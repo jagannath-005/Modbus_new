@@ -649,3 +649,39 @@ def test_optional_basic_auth_protection(test_client, monkeypatch):
     finally:
         monkeypatch.setenv("APP_ACCESS_PASSWORD", "")
         get_settings.cache_clear()
+
+
+def test_async_preview_endpoints(test_client, tmp_path: Path):
+    """Async preview stages files immediately, runs in background, and returns PreviewResponse via polling."""
+    import time
+
+    client, _ = test_client
+    csv_path = tmp_path / "async_sample.csv"
+    csv_path.write_text(
+        "Description,M1,Register,Data Type,Access,Units,Range\n"
+        "Line Voltage,Y,3000,FLOAT32,R,V,0 - 600\n",
+        encoding="utf-8",
+    )
+    with csv_path.open("rb") as f:
+        start_resp = client.post(
+            "/api/ingest/preview-async",
+            data={"vendor": "AsyncVendor", "range_name": "AsyncRange", "models": "M1"},
+            files=[("files", (csv_path.name, f, "text/csv"))],
+        )
+    assert start_resp.status_code == 202, start_resp.text
+    job_id = start_resp.json()["job_id"]
+
+    final_payload = None
+    for _ in range(40):
+        poll_resp = client.get(f"/api/ingest/preview-status/{job_id}")
+        assert poll_resp.status_code == 200, poll_resp.text
+        body = poll_resp.json()
+        if body["status"] == "done":
+            final_payload = body["preview"]
+            break
+        assert body["status"] == "processing"
+        time.sleep(0.05)
+
+    assert final_payload is not None
+    assert final_payload["auto_accepted_registers"] == 1
+    assert client.get(f"/api/ingest/preview-status/{job_id}").status_code == 404

@@ -1,6 +1,12 @@
 from dataclasses import dataclass, field
+from functools import lru_cache
 import re
 from typing import Any
+
+_RE_CTRL_WS = re.compile(r"[\r\n\t]+")
+_RE_MULTI_WS = re.compile(r"\s+")
+_RE_INLINE_WS = re.compile(r"[ \t\r\n]+")
+_RE_HORIZ_WS = re.compile(r"[ \t]+")
 
 
 @dataclass
@@ -179,9 +185,45 @@ def normalize_header(text: Any) -> str:
     """Lowercase and collapse whitespace/newlines for header matching."""
     if text is None:
         return ""
-    cleaned = re.sub(r"[\r\n\t]+", " ", str(text)).strip().lower()
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    return cleaned
+    s = text if isinstance(text, str) else str(text)
+    if "\r" in s or "\n" in s or "\t" in s:
+        s = _RE_CTRL_WS.sub(" ", s)
+    s = s.strip().lower()
+    if "  " in s:
+        s = _RE_MULTI_WS.sub(" ", s)
+    return s
+
+
+_EXACT_FIELD_MAP: dict[str, str] = {}
+for _fname, _syns in EXACT_ONLY_SYNONYMS.items():
+    for _syn in _syns:
+        _EXACT_FIELD_MAP.setdefault(_syn, _fname)
+for _fname, _syns in COLUMN_SYNONYMS.items():
+    for _syn in _syns:
+        _EXACT_FIELD_MAP.setdefault(_syn, _fname)
+
+_LONG_SYNONYMS: tuple[tuple[str, str], ...] = tuple(
+    (syn, fname)
+    for fname, syns in COLUMN_SYNONYMS.items()
+    for syn in syns
+    if len(syn) >= 4
+)
+
+
+@lru_cache(maxsize=8192)
+def _match_norm_column_field(norm: str) -> str | None:
+    if not norm or len(norm) > 120:
+        return None
+    exact = _EXACT_FIELD_MAP.get(norm)
+    if exact is not None:
+        return exact
+    for syn, field_name in _LONG_SYNONYMS:
+        if norm.startswith(syn):
+            return field_name
+    for syn, field_name in _LONG_SYNONYMS:
+        if syn in norm:
+            return field_name
+    return None
 
 
 def match_column_field(header_text: str) -> str | None:
@@ -189,21 +231,7 @@ def match_column_field(header_text: str) -> str | None:
     norm = normalize_header(header_text)
     if not norm:
         return None
-    for field_name, synonyms in EXACT_ONLY_SYNONYMS.items():
-        if norm in synonyms:
-            return field_name
-    for field_name, synonyms in COLUMN_SYNONYMS.items():
-        if norm in synonyms:
-            return field_name
-    for field_name, synonyms in COLUMN_SYNONYMS.items():
-        for syn in synonyms:
-            if len(syn) >= 4 and norm.startswith(syn):
-                return field_name
-    for field_name, synonyms in COLUMN_SYNONYMS.items():
-        for syn in synonyms:
-            if len(syn) >= 4 and syn in norm:
-                return field_name
-    return None
+    return _match_norm_column_field(norm)
 
 
 def parse_address_value(raw: Any) -> tuple[int | None, int | None, str | None]:
@@ -428,7 +456,8 @@ def clean_str(val: Any) -> str | None:
     """Strip cell string and return None when empty or placeholder ('---', '--', '-')."""
     if val is None:
         return None
-    text = re.sub(r"[ \t\r\n]+", " ", str(val)).strip()
+    s = val if isinstance(val, str) else str(val)
+    text = _RE_INLINE_WS.sub(" ", s).strip() if ("\t" in s or "\r" in s or "\n" in s or "  " in s) else s.strip()
     if text in EMPTY_PLACEHOLDERS:
         return None
     return text
@@ -438,7 +467,7 @@ def clean_multiline_str(val: Any) -> str | None:
     """Preserve meaningful line breaks in User Notes while returning None for placeholders."""
     if val is None:
         return None
-    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in str(val).splitlines()]
+    lines = [_RE_HORIZ_WS.sub(" ", ln).strip() for ln in str(val).splitlines()]
     joined = "\n".join(ln for ln in lines if ln)
     if not joined or joined in EMPTY_PLACEHOLDERS:
         return None

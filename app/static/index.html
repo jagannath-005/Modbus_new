@@ -443,8 +443,24 @@
           formData.append("files", f);
         }
 
-        const res = await fetch("/api/ingest/preview", { method: "POST", body: formData });
-        const data = await parseApiResponse(res, "Preview failed");
+        const startRes = await fetch("/api/ingest/preview-async", { method: "POST", body: formData });
+        const startData = await parseApiResponse(startRes, "Upload failed");
+        const jobId = startData.job_id;
+        const startedAt = Date.now();
+        let data = null;
+
+        while (!data) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+          statusEl.textContent = `Parsing & analyzing document in background... (${elapsedSec}s)`;
+          const pollRes = await fetch(`/api/ingest/preview-status/${encodeURIComponent(jobId)}`);
+          const pollData = await parseApiResponse(pollRes, "Preview failed");
+          if (pollData.status === "done") {
+            data = pollData.preview;
+          } else if (pollData.status === "error") {
+            throw new Error(pollData.detail || "Preview failed");
+          }
+        }
 
         currentJob = data;
         regState = new Map(data.candidates.map(c => [c.candidate_id, c.is_selected]));

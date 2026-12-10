@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import gc
 import hashlib
 import json
 from pathlib import Path
@@ -51,18 +52,10 @@ EXCEL_EXTENSIONS = {".xlsx", ".xlsm", ".xls", ".csv"}
 PDF_EXTENSIONS = {".pdf"}
 
 
-async def create_preview_job(
+async def stage_uploaded_files(
     files: Sequence[UploadFile],
-    vendor_name: str,
-    range_name: str,
-    requested_models: list[str],
-    db: Session,
-) -> PreviewResponse:
-    """
-    Extract uploaded files, dynamically determine important fields, auto-commit
-    complete valid rows directly to DB ('accepted') + auto-rejected rows ('rejected'),
-    and stage only incomplete rows needing preview.
-    """
+) -> tuple[uuid.UUID, list[Path]]:
+    """Validate and persist uploaded files into a per-job staging directory."""
     if not files:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least one file is required.")
 
@@ -72,12 +65,7 @@ async def create_preview_job(
     job_dir.mkdir(parents=True, exist_ok=True)
 
     max_bytes = settings.max_upload_mb * 1024 * 1024
-    raw_candidates: list[ExtractedRegisterCandidate] = []
-    raw_commands: list[ExtractedCommandCandidate] = []
-    merged_ref_tables: dict[str, list[dict[str, Any]]] = {}
-    file_metadata: list[dict] = []
-    per_file_info: dict[str, tuple[str, list[str], list[str]]] = {}
-
+    saved_paths: list[Path] = []
     for upload in files:
         filename = Path(upload.filename or "upload").name
         suffix = Path(filename).suffix.lower()
@@ -96,6 +84,52 @@ async def create_preview_job(
 
         saved_path = job_dir / filename
         saved_path.write_bytes(content)
+        saved_paths.append(saved_path)
+    return job_id, saved_paths
+
+
+async def create_preview_job(
+    files: Sequence[UploadFile],
+    vendor_name: str,
+    range_name: str,
+    requested_models: list[str],
+    db: Session,
+) -> PreviewResponse:
+    """
+    Extract uploaded files, dynamically determine important fields, auto-commit
+    complete valid rows directly to DB ('accepted') + auto-rejected rows ('rejected'),
+    and stage only incomplete rows needing preview.
+    """
+    job_id, saved_paths = await stage_uploaded_files(files)
+    return process_staged_files(
+        job_id=job_id,
+        saved_paths=saved_paths,
+        vendor_name=vendor_name,
+        range_name=range_name,
+        requested_models=requested_models,
+        db=db,
+    )
+
+
+def process_staged_files(
+    job_id: uuid.UUID,
+    saved_paths: Sequence[Path],
+    vendor_name: str,
+    range_name: str,
+    requested_models: list[str],
+    db: Session,
+) -> PreviewResponse:
+    """Parse already-staged files, run field triage, persist auto-classified rows, and return preview."""
+    settings = get_settings()
+    raw_candidates: list[ExtractedRegisterCandidate] = []
+    raw_commands: list[ExtractedCommandCandidate] = []
+    merged_ref_tables: dict[str, list[dict[str, Any]]] = {}
+    file_metadata: list[dict] = []
+    per_file_info: dict[str, tuple[str, list[str], list[str]]] = {}
+
+    for saved_path in saved_paths:
+        filename = saved_path.name
+        suffix = saved_path.suffix.lower()
 
         if suffix in EXCEL_EXTENSIONS:
             file_type = "csv" if suffix == ".csv" else "excel"
@@ -123,6 +157,7 @@ async def create_preview_job(
                 merged_ref_tables.setdefault(ref_key, []).extend(entries)
 
         raw_candidates.extend(cands)
+        cands.clear()
         per_file_info[filename] = (file_type, detected_models, warnings)
         file_metadata.append(
             {
@@ -137,6 +172,7 @@ async def create_preview_job(
     triaged_commands, cmd_report = select_and_classify_commands(raw_commands)
     raw_candidates.clear()
     raw_commands.clear()
+    gc.collect()
 
     analysis_list = [r.to_dict() for r in reg_reports.values()]
     if cmd_report is not None:
@@ -149,6 +185,14 @@ async def create_preview_job(
     auto_accepted_cmds = [c for c in triaged_commands if c.triage_status == "auto_accepted"]
     preview_cmds = [c for c in triaged_commands if c.triage_status == "needs_preview"]
     auto_rejected_cmds = [c for c in triaged_commands if c.triage_status == "auto_rejected"]
+
+    total_candidates = len(triaged_candidates)
+    total_commands = len(triaged_commands)
+    auto_accepted_reg_count = len(auto_accepted_regs)
+    preview_reg_count = len(preview_regs)
+    auto_rejected_reg_count = len(auto_rejected_regs)
+    auto_accepted_cmd_count = len(auto_accepted_cmds)
+    preview_cmd_count = len(preview_cmds)
 
     file_summaries: list[FileParseSummary] = []
     for filename, (file_type, detected_models, warnings) in per_file_info.items():
@@ -171,6 +215,9 @@ async def create_preview_job(
             )
         )
 
+    triaged_candidates.clear()
+    triaged_commands.clear()
+
     has_pending_preview = bool(preview_regs or preview_cmds)
     now = datetime.now(timezone.utc)
     staged_payload = {
@@ -181,13 +228,13 @@ async def create_preview_job(
         "important_fields_analysis": analysis_list,
     }
     summary = {
-        "total_candidates": len(triaged_candidates),
-        "auto_accepted_registers": len(auto_accepted_regs),
-        "pending_preview_registers": len(preview_regs),
-        "auto_rejected_registers": len(auto_rejected_regs),
-        "total_commands": len(triaged_commands),
-        "auto_accepted_commands": len(auto_accepted_cmds),
-        "pending_preview_commands": len(preview_cmds),
+        "total_candidates": total_candidates,
+        "auto_accepted_registers": auto_accepted_reg_count,
+        "pending_preview_registers": preview_reg_count,
+        "auto_rejected_registers": auto_rejected_reg_count,
+        "total_commands": total_commands,
+        "auto_accepted_commands": auto_accepted_cmd_count,
+        "pending_preview_commands": preview_cmd_count,
     }
 
     job = IngestionJob(
@@ -210,6 +257,10 @@ async def create_preview_job(
     direct_cmd_batch = [(c, "accepted") for c in auto_accepted_cmds] + [
         (c, "rejected") for c in auto_rejected_cmds
     ]
+    auto_accepted_regs.clear()
+    auto_rejected_regs.clear()
+    auto_accepted_cmds.clear()
+    auto_rejected_cmds.clear()
 
     if direct_reg_batch or direct_cmd_batch or merged_ref_tables:
         persist_res = _persist_records_batch(
@@ -221,6 +272,8 @@ async def create_preview_job(
             reference_tables=merged_ref_tables,
             job_id=job.id,
         )
+        direct_reg_batch.clear()
+        direct_cmd_batch.clear()
         job.summary = {
             **job.summary,
             "direct_registers_upserted": persist_res["registers_upserted"],
@@ -230,6 +283,7 @@ async def create_preview_job(
         }
 
     db.commit()
+    gc.collect()
 
     return PreviewResponse(
         job_id=job.id,
@@ -238,15 +292,15 @@ async def create_preview_job(
         range_name=job.range_name,
         requested_models=job.requested_models,
         files=file_summaries,
-        total_candidates=len(triaged_candidates),
-        selected_candidates=len(auto_accepted_regs) + len(preview_regs),
-        auto_accepted_registers=len(auto_accepted_regs),
-        pending_preview_registers=len(preview_regs),
-        auto_rejected_registers=len(auto_rejected_regs),
-        total_commands=len(triaged_commands),
-        selected_commands=len(auto_accepted_cmds) + len(preview_cmds),
-        auto_accepted_commands=len(auto_accepted_cmds),
-        pending_preview_commands=len(preview_cmds),
+        total_candidates=total_candidates,
+        selected_candidates=auto_accepted_reg_count + preview_reg_count,
+        auto_accepted_registers=auto_accepted_reg_count,
+        pending_preview_registers=preview_reg_count,
+        auto_rejected_registers=auto_rejected_reg_count,
+        total_commands=total_commands,
+        selected_commands=auto_accepted_cmd_count + preview_cmd_count,
+        auto_accepted_commands=auto_accepted_cmd_count,
+        pending_preview_commands=preview_cmd_count,
         important_fields_analysis=analysis_list,
         candidates=preview_regs,
         commands=preview_cmds,

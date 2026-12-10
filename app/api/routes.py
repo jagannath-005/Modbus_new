@@ -1,9 +1,12 @@
-from typing import Literal
+import threading
+import time
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import (
     AcceptedRegister,
@@ -35,11 +38,71 @@ from app.services.ingestion_service import (
     delete_product_command_from_db,
     delete_product_from_db,
     delete_product_register_from_db,
+    process_staged_files,
+    stage_uploaded_files,
     update_register_review_status,
     update_saved_register,
 )
 
 router = APIRouter(prefix="/api", tags=["modbus-ingestion"])
+_ASYNC_PREVIEW_LOCK = threading.Lock()
+_ASYNC_PREVIEW_JOBS: dict[str, dict[str, Any]] = {}
+_ASYNC_JOB_TTL_SECONDS = 1800.0
+
+
+def _prune_async_jobs(now: float) -> None:
+    expired = [
+        jid
+        for jid, info in _ASYNC_PREVIEW_JOBS.items()
+        if info.get("status") != "processing" and (now - info.get("created_at", now)) > _ASYNC_JOB_TTL_SECONDS
+    ]
+    for jid in expired:
+        _ASYNC_PREVIEW_JOBS.pop(jid, None)
+
+
+def _run_async_preview_worker(
+    job_id: UUID,
+    saved_paths: list,
+    vendor_name: str,
+    range_name: str,
+    parsed_models: list[str],
+    bind: Any,
+) -> None:
+    WorkerSession = sessionmaker(bind=bind, autoflush=False, autocommit=False, expire_on_commit=False)
+    worker_db = WorkerSession()
+    job_key = str(job_id)
+    try:
+        preview = process_staged_files(
+            job_id=job_id,
+            saved_paths=saved_paths,
+            vendor_name=vendor_name,
+            range_name=range_name,
+            requested_models=parsed_models,
+            db=worker_db,
+        )
+        payload = preview.model_dump(mode="json")
+        with _ASYNC_PREVIEW_LOCK:
+            _ASYNC_PREVIEW_JOBS[job_key] = {
+                "status": "done",
+                "preview": payload,
+                "created_at": time.monotonic(),
+            }
+    except HTTPException as exc:
+        with _ASYNC_PREVIEW_LOCK:
+            _ASYNC_PREVIEW_JOBS[job_key] = {
+                "status": "error",
+                "detail": str(exc.detail),
+                "created_at": time.monotonic(),
+            }
+    except Exception as exc:
+        with _ASYNC_PREVIEW_LOCK:
+            _ASYNC_PREVIEW_JOBS[job_key] = {
+                "status": "error",
+                "detail": f"Processing failed: {exc}",
+                "created_at": time.monotonic(),
+            }
+    finally:
+        worker_db.close()
 
 
 @router.get("/health")
@@ -72,6 +135,49 @@ async def ingest_preview(
         requested_models=parsed_models,
         db=db,
     )
+
+
+@router.post("/ingest/preview-async", status_code=status.HTTP_202_ACCEPTED)
+async def ingest_preview_async(
+    files: list[UploadFile] = File(...),
+    vendor: str = Form(..., min_length=1),
+    range_name: str = Form(..., min_length=1),
+    models: str = Form("", description="Comma-separated product model names"),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Stage uploads immediately, run parsing/triage/persistence in background, and return job_id."""
+    parsed_models = [m.strip() for m in models.split(",") if m.strip()]
+    job_id, saved_paths = await stage_uploaded_files(files)
+    job_key = str(job_id)
+    now = time.monotonic()
+    with _ASYNC_PREVIEW_LOCK:
+        _prune_async_jobs(now)
+        _ASYNC_PREVIEW_JOBS[job_key] = {"status": "processing", "created_at": now}
+
+    worker = threading.Thread(
+        target=_run_async_preview_worker,
+        args=(job_id, saved_paths, vendor, range_name, parsed_models, db.get_bind()),
+        daemon=True,
+    )
+    worker.start()
+    return {"job_id": job_key, "status": "processing"}
+
+
+@router.get("/ingest/preview-status/{job_id}")
+def get_async_preview_status(job_id: UUID) -> JSONResponse:
+    """Poll background ingestion status and return the completed PreviewResponse once ready."""
+    job_key = str(job_id)
+    with _ASYNC_PREVIEW_LOCK:
+        entry = _ASYNC_PREVIEW_JOBS.get(job_key)
+        if entry is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found.")
+        state = entry["status"]
+        if state == "processing":
+            return JSONResponse({"job_id": job_key, "status": "processing"})
+        _ASYNC_PREVIEW_JOBS.pop(job_key, None)
+        if state == "error":
+            return JSONResponse({"job_id": job_key, "status": "error", "detail": entry.get("detail", "Preview failed")})
+        return JSONResponse({"job_id": job_key, "status": "done", "preview": entry["preview"]})
 
 
 @router.post("/ingest/commit/{job_id}", response_model=CommitResponse)

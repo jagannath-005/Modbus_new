@@ -110,6 +110,7 @@ def select_and_classify_candidates(
             )
         )
 
+    deduped.clear()
     return results, group_reports
 
 
