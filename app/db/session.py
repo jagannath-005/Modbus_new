@@ -9,13 +9,23 @@ class Base(DeclarativeBase):
     """Base declarative class for all ORM models."""
 
 
+def normalize_database_url(url: str) -> str:
+    """Rewrite cloud postgres:// / postgresql:// URLs to use the installed psycopg v3 driver."""
+    trimmed = url.strip()
+    if trimmed.startswith("postgres://"):
+        return "postgresql+psycopg://" + trimmed[len("postgres://") :]
+    if trimmed.startswith("postgresql://"):
+        return "postgresql+psycopg://" + trimmed[len("postgresql://") :]
+    return trimmed
+
+
 def build_engine(database_url: str | None = None):
     """Create a SQLAlchemy engine for PostgreSQL (or SQLite in tests)."""
-    url = database_url or get_settings().database_url
+    url = normalize_database_url(database_url or get_settings().database_url)
     if url.startswith("sqlite"):
         connect_args = {"check_same_thread": False}
     else:
-        connect_args = {"connect_timeout": 5}
+        connect_args = {"connect_timeout": 10}
     return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
 
 

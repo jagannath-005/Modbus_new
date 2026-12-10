@@ -603,3 +603,49 @@ def test_manual_edit_preview_accepted_and_rejected_registers(test_client, tmp_pa
     assert "openEditPreviewRegister" in ui_html
     assert "openEditSavedRegister" in ui_html
     assert "setPreviewDestination" in ui_html
+
+
+def test_normalize_database_url_schemes():
+    """Cloud postgres:// and postgresql:// URIs rewrite to psycopg3 while keeping query args intact."""
+    from app.db.session import normalize_database_url
+
+    assert (
+        normalize_database_url("postgres://u:p@ep-cool.neon.tech/neondb?sslmode=require")
+        == "postgresql+psycopg://u:p@ep-cool.neon.tech/neondb?sslmode=require"
+    )
+    assert (
+        normalize_database_url("postgresql://u:p@dpg-123/modbus_registry")
+        == "postgresql+psycopg://u:p@dpg-123/modbus_registry"
+    )
+    assert (
+        normalize_database_url("postgresql+psycopg://u:p@localhost:5432/modbus_registry")
+        == "postgresql+psycopg://u:p@localhost:5432/modbus_registry"
+    )
+    assert normalize_database_url("sqlite:///tmp/test.db") == "sqlite:///tmp/test.db"
+
+
+def test_optional_basic_auth_protection(test_client, monkeypatch):
+    """When APP_ACCESS_PASSWORD is set, /api/health stays public and app/API require Basic Auth."""
+    import base64
+
+    client, _ = test_client
+    monkeypatch.setenv("APP_ACCESS_USERNAME", "modbusadmin")
+    monkeypatch.setenv("APP_ACCESS_PASSWORD", "s3cr3t-pass")
+    get_settings.cache_clear()
+    try:
+        # /api/health remains accessible without credentials for Render health probes
+        assert client.get("/api/health").status_code == 200
+
+        # Protected UI & API reject missing or invalid credentials
+        assert client.get("/").status_code == 401
+        assert client.get("/api/products").status_code == 401
+        bad_token = base64.b64encode(b"modbusadmin:wrong").decode("ascii")
+        assert client.get("/api/products", headers={"Authorization": f"Basic {bad_token}"}).status_code == 401
+
+        # Valid Basic Auth succeeds
+        good_token = base64.b64encode(b"modbusadmin:s3cr3t-pass").decode("ascii")
+        assert client.get("/", headers={"Authorization": f"Basic {good_token}"}).status_code == 200
+        assert client.get("/api/products", headers={"Authorization": f"Basic {good_token}"}).status_code == 200
+    finally:
+        monkeypatch.setenv("APP_ACCESS_PASSWORD", "")
+        get_settings.cache_clear()

@@ -14,7 +14,7 @@ A FastAPI + PostgreSQL ingestion service (with a built-in lightweight web UI) fo
 - **Service Selection & Preview/Confirm Workflow**
   - Automatically deduplicates rows, classifies categories (`measurement`, `settings`, `control`, `diagnostics`), filters out `Reserved` / `Not used` placeholders by default, and stages a preview job (`POST /api/ingest/preview`) so you can review or toggle items before committing (`POST /api/ingest/commit/{job_id}`).
 - **Relational PostgreSQL Storage**
-  - Stores normalized entities with deduplicated register/command definitions and many-to-many product mappings (`vendors`, `product_ranges`, `products`, `registers`, `product_registers`, `modbus_commands`, `product_commands`, `range_reference_data`, `ingestion_jobs`).
+  - Stores normalized entities with deduplicated register/command definitions and physically separated Accepted / Rejected register tables (`vendors`, `product_ranges`, `products`, `registers`, `accepted_registers`, `rejected_registers`, `modbus_commands`, `product_commands`, `range_reference_data`, `ingestion_jobs`).
 
 ## Project Structure
 
@@ -121,3 +121,22 @@ To run the integration tests against a PostgreSQL test database:
 $env:TEST_DATABASE_URL="postgresql+psycopg://postgres:postgres@localhost:5432/modbus_registry_test"
 python -m pytest -v
 ```
+
+## Deploying to the Web (Render + Managed Postgres / Neon)
+
+This repository includes a production [Dockerfile](Dockerfile) and [render.yaml](render.yaml) Blueprint for one-click GitHub deployment.
+
+### Option A: One-Click Render Blueprint (Render Web Service + Managed Postgres)
+1. Push this repo to GitHub (already linked to `Modbus_new`).
+2. In the **Render Dashboard**, choose **New → Blueprint** and select your `Modbus_new` repository.
+3. Render reads `render.yaml` and automatically provisions:
+   - The `modbus-register-extractor` Docker web service (health check at `/api/health`)
+   - The `modbus-postgres` managed PostgreSQL database (linked to `DATABASE_URL`)
+   - Auto-generated `APP_ACCESS_PASSWORD` (HTTP Basic Auth protecting the UI & API while keeping `/api/health` open)
+4. When prompted during Blueprint setup, paste your `LLM_API_KEY` (e.g., Gemini API key).
+
+### Option B: Render Web Service + External Neon PostgreSQL
+*(Useful if you want an always-available free serverless Postgres without Render's 90-day free DB expiry.)*
+1. Create a free project in **Neon** and copy the Postgres connection string (e.g., `postgresql://user:pass@ep-xxx.aws.neon.tech/neondb?sslmode=require`).
+2. Deploy the web service on **Render** (`runtime: docker`), and set `DATABASE_URL` to your Neon connection string — `normalize_database_url()` automatically adapts `postgres://` and `postgresql://` URLs to `postgresql+psycopg://` while preserving SSL parameters.
+3. Set `LLM_API_KEY`, `LLM_API_BASE`, `LLM_MODEL`, `LLM_FALLBACK_ENABLED=true`, `APP_ACCESS_USERNAME`, and `APP_ACCESS_PASSWORD` in Render **Environment Variables**.

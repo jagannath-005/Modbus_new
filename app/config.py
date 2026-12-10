@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
 
+    app_access_username: str = "admin"
+    app_access_password: str = ""
+
 
 @lru_cache
 def get_settings() -> Settings:

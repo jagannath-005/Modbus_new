@@ -675,6 +675,7 @@ def test_client(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("LLM_API_KEY", "")
     monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
+    monkeypatch.setenv("APP_ACCESS_PASSWORD", "")
     get_settings.cache_clear()
 
     engine = build_engine(db_url)
