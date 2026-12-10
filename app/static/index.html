@@ -36,7 +36,7 @@
     h2 { font-size: 1.05rem; color: var(--accent); }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
     label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px; }
-    input, select, button {
+    input, select, textarea, button {
       width: 100%;
       padding: 8px 10px;
       border-radius: 6px;
@@ -44,6 +44,32 @@
       background: #0f172a;
       color: var(--text);
       font-size: 0.88rem;
+      font-family: inherit;
+    }
+    button.sm, select.sm {
+      padding: 4px 8px;
+      font-size: 0.75rem;
+      width: auto;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    .modal-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      max-width: 860px;
+      width: 100%;
+      max-height: 90vh;
+      overflow-y: auto;
+      padding: 18px;
     }
     button {
       background: var(--accent);
@@ -142,8 +168,8 @@
         <button type="button" id="tabCmds" class="secondary" onclick="switchPreviewTab('cmds')">Pending Commands</button>
         <button type="button" id="tabRefs" class="secondary" onclick="switchPreviewTab('refs')">Reference Tables</button>
         <span style="flex:1"></span>
-        <button type="button" class="secondary" onclick="toggleFiltered(true)">Select All Filtered</button>
-        <button type="button" class="secondary" onclick="toggleFiltered(false)">Deselect All Filtered</button>
+        <button type="button" class="secondary" onclick="toggleFiltered(true)">Send Filtered &rarr; Accepted</button>
+        <button type="button" class="secondary" onclick="toggleFiltered(false)">Send Filtered &rarr; Rejected</button>
         <button type="button" class="success" id="commitBtn" onclick="commitPreview()">Save Review Decisions</button>
       </div>
       <div id="commitStatus" class="status" style="margin-top:6px;"></div>
@@ -259,9 +285,126 @@
     </div>
   </div>
 
+  <div id="editModal" class="modal-backdrop" onclick="if (event.target === this) closeEditModal()">
+    <div class="modal-card">
+      <div class="row-actions" style="justify-content:space-between; margin-top:0;">
+        <h2 id="editModalTitle" style="margin:0;">Edit Register</h2>
+        <button type="button" class="secondary sm" onclick="closeEditModal()">Close</button>
+      </div>
+      <div id="editModalSubtitle" class="status" style="margin-top:4px; margin-bottom:10px;"></div>
+      <form id="editRegisterForm" onsubmit="saveEditModal(event)">
+        <div class="grid">
+          <div>
+            <label for="editReviewStatus">Target Table</label>
+            <select id="editReviewStatus">
+              <option value="accepted">Accepted Registers (accepted_registers)</option>
+              <option value="rejected">Rejected Registers (rejected_registers)</option>
+            </select>
+          </div>
+          <div>
+            <label for="editAddress">Register Address</label>
+            <input id="editAddress" type="number" min="0" required />
+          </div>
+          <div>
+            <label for="editAddressEnd">End Register (optional)</label>
+            <input id="editAddressEnd" type="number" min="0" />
+          </div>
+          <div>
+            <label for="editRegisterType">Register Type</label>
+            <select id="editRegisterType">
+              <option value="holding">holding</option>
+              <option value="input">input</option>
+              <option value="coil">coil</option>
+              <option value="discrete_input">discrete_input</option>
+            </select>
+          </div>
+          <div style="grid-column: span 2;">
+            <label for="editName">Name</label>
+            <input id="editName" required />
+          </div>
+          <div>
+            <label for="editFunctionCode">Function Code</label>
+            <input id="editFunctionCode" placeholder="e.g. 03, 01/02" />
+          </div>
+          <div>
+            <label for="editDataType">Data Type</label>
+            <input id="editDataType" placeholder="e.g. UINT16, FLOAT32, BOOLEAN" />
+          </div>
+          <div>
+            <label for="editSizeWords">Words (Size)</label>
+            <input id="editSizeWords" type="number" min="1" />
+          </div>
+          <div>
+            <label for="editUnit">Unit</label>
+            <input id="editUnit" placeholder="e.g. V, A, kW, Hz" />
+          </div>
+          <div>
+            <label for="editScaleFactor">Scale Factor</label>
+            <input id="editScaleFactor" placeholder="e.g. 0.1" />
+          </div>
+          <div>
+            <label for="editAccessMode">Access</label>
+            <input id="editAccessMode" placeholder="e.g. R, W, R/W, RWC" />
+          </div>
+          <div>
+            <label for="editRangeRaw">Range</label>
+            <input id="editRangeRaw" placeholder="e.g. 0 - 100" />
+          </div>
+          <div>
+            <label for="editDefaultValue">Default</label>
+            <input id="editDefaultValue" />
+          </div>
+          <div>
+            <label for="editNonVolatile">Non-Volatile (NV)</label>
+            <select id="editNonVolatile">
+              <option value="">Unset</option>
+              <option value="true">Y (True)</option>
+              <option value="false">N (False)</option>
+            </select>
+          </div>
+          <div>
+            <label for="editRefRegister">Ref Register</label>
+            <input id="editRefRegister" type="number" min="0" />
+          </div>
+          <div>
+            <label for="editBitPos">Bit Position</label>
+            <input id="editBitPos" type="number" min="0" />
+          </div>
+          <div>
+            <label for="editCategory">Category</label>
+            <select id="editCategory">
+              <option value="measurement">measurement</option>
+              <option value="settings">settings</option>
+              <option value="control">control</option>
+              <option value="diagnostics">diagnostics</option>
+            </select>
+          </div>
+          <div style="grid-column: span 2;">
+            <label for="editChapter">Hierarchy / Chapter</label>
+            <input id="editChapter" />
+          </div>
+        </div>
+        <div style="margin-top:10px;">
+          <label for="editDescription">Description / Notes</label>
+          <textarea id="editDescription" rows="3"></textarea>
+        </div>
+        <div id="editExtraFieldsWrap" style="margin-top:10px; display:none;">
+          <label>Custom Document Fields</label>
+          <div id="editExtraFieldsGrid" class="grid"></div>
+        </div>
+        <div id="editModalStatus" class="status" style="margin-top:8px;"></div>
+        <div class="row-actions" style="justify-content:flex-end;">
+          <button type="button" class="secondary" onclick="closeEditModal()">Cancel</button>
+          <button type="submit" class="success" id="editModalSaveBtn">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script>
     let currentJob = null;
     let regState = new Map();
+    let regEdits = new Map();
     let cmdState = new Map();
     let currentPage = 0;
     const PAGE_SIZE = 200;
@@ -305,6 +448,7 @@
 
         currentJob = data;
         regState = new Map(data.candidates.map(c => [c.candidate_id, c.is_selected]));
+        regEdits = new Map();
         cmdState = new Map((data.commands || []).map(c => [c.candidate_id, c.is_selected]));
         initPreviewFilters(data);
         renderPreviewMeta(data);
@@ -527,14 +671,24 @@
         filtered,
         REGISTER_FIELD_DEFS,
         [
-          { label: "Keep", render: c => `<input type="checkbox" ${regState.get(c.candidate_id) ? "checked" : ""} onchange="regState.set('${c.candidate_id}', this.checked)" />` },
+          {
+            label: "Destination",
+            render: c => {
+              const isAcc = Boolean(regState.get(c.candidate_id));
+              return `<select class="sm" onchange="setPreviewDestination('${c.candidate_id}', this.value)">` +
+                `<option value="accepted" ${isAcc ? "selected" : ""}>Accepted</option>` +
+                `<option value="rejected" ${!isAcc ? "selected" : ""}>Rejected</option>` +
+                `</select>`;
+            }
+          },
           { key: "product_model", label: "Model" },
           { key: "register_type", label: "Type" },
           { key: "address", label: "Register" }
         ],
         [
           { label: "Missing Important", render: c => (c.missing_important_fields || []).length ? c.missing_important_fields.map(f => `<span class="badge skip">${escapeHtml(formatFieldLabel(f))}</span>`).join(" ") : '<span class="status">—</span>' },
-          { label: "Service Reason", render: c => `<span class="badge ${c.is_selected ? "ok" : "skip"}">${escapeHtml(c.selection_reason)}</span>` }
+          { label: "Service Reason", render: c => `<span class="badge ${regState.get(c.candidate_id) ? "ok" : "skip"}">${escapeHtml(c.selection_reason)}</span>` },
+          { label: "Action", render: c => `<button type="button" class="secondary sm" onclick="openEditPreviewRegister('${c.candidate_id}')">Edit</button>` }
         ]
       );
       renderDynamicTable("previewHead", "previewBody", slice, cols);
@@ -611,9 +765,17 @@
       document.getElementById("tabRefs").className = tab === "refs" ? "tab-active" : "secondary";
     }
 
+    function setPreviewDestination(candidateId, dest) {
+      regState.set(candidateId, dest === "accepted");
+      const cand = currentJob && (currentJob.candidates || []).find(c => c.candidate_id === candidateId);
+      if (cand) cand.is_selected = dest === "accepted";
+      renderRegistersPreview();
+    }
+
     function toggleFiltered(checked) {
       for (const c of getFilteredCandidates()) {
         regState.set(c.candidate_id, checked);
+        c.is_selected = checked;
       }
       renderRegistersPreview();
     }
@@ -626,9 +788,15 @@
       btn.disabled = true;
 
       try {
-        const decisions = Array.from(regState.entries()).map(([candidate_id, is_selected]) => ({
-          candidate_id, is_selected
-        }));
+        const decisions = Array.from(regState.entries()).map(([candidate_id, is_selected]) => {
+          const edits = regEdits.get(candidate_id) || {};
+          return {
+            candidate_id,
+            is_selected,
+            review_status: is_selected ? "accepted" : "rejected",
+            ...edits,
+          };
+        });
         const command_decisions = Array.from(cmdState.entries()).map(([candidate_id, is_selected]) => ({
           candidate_id, is_selected
         }));
@@ -730,9 +898,14 @@
             { label: "Reason", render: r => `<span class="badge ${targetStatus === "rejected" ? "ok" : "skip"}">${escapeHtml(r.selection_reason || "")}</span>` },
             {
               label: "Action",
-              render: r =>
-                `<button type="button" class="secondary" onclick="moveRegisterStatus(${activeProductId}, ${r.id}, '${targetStatus}')">${actionLabel}</button> ` +
-                `<button type="button" class="danger" onclick="deleteSavedRegister(${activeProductId}, ${r.id})">Delete</button>`
+              render: r => {
+                const curStatus = targetStatus === "rejected" ? "accepted" : "rejected";
+                return (
+                  `<button type="button" class="secondary sm" onclick="openEditSavedRegister(${activeProductId}, ${r.id}, '${curStatus}')">Edit</button> ` +
+                  `<button type="button" class="secondary sm" onclick="moveRegisterStatus(${activeProductId}, ${r.id}, '${targetStatus}')">${actionLabel}</button> ` +
+                  `<button type="button" class="danger sm" onclick="deleteSavedRegister(${activeProductId}, ${r.id})">Delete</button>`
+                );
+              }
             }
           ]
         );
@@ -866,6 +1039,184 @@
       document.getElementById("productDetailsWrap").style.display = "none";
       statusEl.textContent = `Cleared DB: ${data.deleted.products} product(s), ${data.deleted.registers} register(s), ${data.deleted.modbus_commands} command(s).`;
       await loadProducts();
+    }
+
+    let activeEditContext = null;
+
+    function populateEditModal(row, title, subtitle, initialStatus) {
+      document.getElementById("editModalTitle").textContent = title;
+      document.getElementById("editModalSubtitle").textContent = subtitle;
+      document.getElementById("editModalStatus").textContent = "";
+      document.getElementById("editReviewStatus").value = initialStatus;
+      document.getElementById("editAddress").value = row.address ?? "";
+      document.getElementById("editAddressEnd").value = row.address_end ?? "";
+      document.getElementById("editRegisterType").value = row.register_type || "holding";
+      document.getElementById("editName").value = row.name || "";
+      document.getElementById("editFunctionCode").value = row.function_code || "";
+      document.getElementById("editDataType").value = row.data_type || "";
+      document.getElementById("editSizeWords").value = row.size_words ?? "";
+      document.getElementById("editUnit").value = row.unit || "";
+      document.getElementById("editScaleFactor").value = row.scale_factor || "";
+      document.getElementById("editAccessMode").value = row.access_mode || "";
+      document.getElementById("editRangeRaw").value =
+        row.range_raw || [row.range_min, row.range_max].filter(Boolean).join(" - ");
+      document.getElementById("editDefaultValue").value = row.default_value || "";
+      document.getElementById("editNonVolatile").value =
+        row.non_volatile === true ? "true" : (row.non_volatile === false ? "false" : "");
+      document.getElementById("editRefRegister").value = row.reference_register ?? "";
+      document.getElementById("editBitPos").value = row.bit_position ?? "";
+      document.getElementById("editCategory").value = row.category || "measurement";
+      document.getElementById("editChapter").value = row.chapter || "";
+      document.getElementById("editDescription").value = row.description || "";
+
+      const extraWrap = document.getElementById("editExtraFieldsWrap");
+      const extraGrid = document.getElementById("editExtraFieldsGrid");
+      const extras = row.extra_fields || {};
+      const extraKeys = Object.keys(extras);
+      if (extraKeys.length) {
+        extraWrap.style.display = "block";
+        extraGrid.innerHTML = extraKeys.map((k, idx) => `
+          <div>
+            <label for="editExtra_${idx}">${escapeHtml(k)}</label>
+            <input id="editExtra_${idx}" data-extra-key="${escapeHtml(k)}" value="${escapeHtml(extras[k] ?? "")}" />
+          </div>
+        `).join("");
+      } else {
+        extraWrap.style.display = "none";
+        extraGrid.innerHTML = "";
+      }
+
+      document.getElementById("editModal").style.display = "flex";
+    }
+
+    function openEditPreviewRegister(candidateId) {
+      if (!currentJob) return;
+      const cand = (currentJob.candidates || []).find(c => c.candidate_id === candidateId);
+      if (!cand) return;
+      activeEditContext = { mode: "preview", candidateId };
+      const initialStatus = regState.get(candidateId) ? "accepted" : "rejected";
+      populateEditModal(
+        cand,
+        `Edit Pending Register (${cand.product_model})`,
+        `Candidate ${candidateId} — changes apply in Preview until you click "Save Review Decisions".`,
+        initialStatus
+      );
+    }
+
+    function openEditSavedRegister(productId, registerId, currentStatus) {
+      const list = currentStatus === "accepted" ? activeAcceptedRegisters : activeRejectedRegisters;
+      const row = list.find(r => r.id === registerId);
+      if (!row) return;
+      activeEditContext = { mode: "saved", productId, registerId, currentStatus };
+      populateEditModal(
+        row,
+        `Edit Saved Register (${activeProductName || ""})`,
+        `Saved in ${currentStatus}_registers (ID ${registerId}) — saving updates PostgreSQL immediately.`,
+        currentStatus
+      );
+    }
+
+    function closeEditModal() {
+      document.getElementById("editModal").style.display = "none";
+      activeEditContext = null;
+    }
+
+    function _parseOptInt(id) {
+      const v = document.getElementById(id).value.trim();
+      return v === "" ? null : parseInt(v, 10);
+    }
+
+    function _collectEditPayload() {
+      const nvRaw = document.getElementById("editNonVolatile").value;
+      const rangeVal = document.getElementById("editRangeRaw").value.trim();
+      const extraFields = {};
+      for (const el of document.querySelectorAll("#editExtraFieldsGrid input[data-extra-key]")) {
+        const key = el.getAttribute("data-extra-key");
+        const val = el.value.trim();
+        if (val !== "") extraFields[key] = val;
+      }
+      const payload = {
+        review_status: document.getElementById("editReviewStatus").value,
+        address: parseInt(document.getElementById("editAddress").value, 10),
+        address_end: _parseOptInt("editAddressEnd"),
+        register_type: document.getElementById("editRegisterType").value,
+        name: document.getElementById("editName").value.trim(),
+        function_code: document.getElementById("editFunctionCode").value.trim() || null,
+        data_type: document.getElementById("editDataType").value.trim() || null,
+        size_words: _parseOptInt("editSizeWords"),
+        unit: document.getElementById("editUnit").value.trim() || null,
+        scale_factor: document.getElementById("editScaleFactor").value.trim() || null,
+        access_mode: document.getElementById("editAccessMode").value.trim() || null,
+        range_raw: rangeVal || null,
+        range_min: rangeVal ? undefined : null,
+        range_max: rangeVal ? undefined : null,
+        default_value: document.getElementById("editDefaultValue").value.trim() || null,
+        non_volatile: nvRaw === "" ? null : nvRaw === "true",
+        reference_register: _parseOptInt("editRefRegister"),
+        bit_position: _parseOptInt("editBitPos"),
+        category: document.getElementById("editCategory").value,
+        chapter: document.getElementById("editChapter").value.trim() || null,
+        description: document.getElementById("editDescription").value.trim() || null,
+      };
+      if (document.querySelectorAll("#editExtraFieldsGrid input[data-extra-key]").length) {
+        payload.extra_fields = extraFields;
+      }
+      if (payload.range_min === undefined) delete payload.range_min;
+      if (payload.range_max === undefined) delete payload.range_max;
+      return payload;
+    }
+
+    async function saveEditModal(e) {
+      e.preventDefault();
+      if (!activeEditContext) return;
+      const statusEl = document.getElementById("editModalStatus");
+      const saveBtn = document.getElementById("editModalSaveBtn");
+      const payload = _collectEditPayload();
+      if (!payload.name || Number.isNaN(payload.address)) {
+        statusEl.textContent = "Register address and name are required.";
+        return;
+      }
+
+      if (activeEditContext.mode === "preview") {
+        const cand = (currentJob.candidates || []).find(c => c.candidate_id === activeEditContext.candidateId);
+        if (!cand) return;
+        const { review_status, ...fieldEdits } = payload;
+        Object.assign(cand, fieldEdits);
+        if (!payload.range_raw) {
+          cand.range_min = null;
+          cand.range_max = null;
+        }
+        cand.is_selected = review_status === "accepted";
+        cand.selection_reason = cand.is_selected ? "user_edited_accepted" : "user_rejected";
+        regState.set(cand.candidate_id, cand.is_selected);
+        regEdits.set(cand.candidate_id, fieldEdits);
+        closeEditModal();
+        renderRegistersPreview();
+        document.getElementById("commitStatus").textContent =
+          `Updated ${cand.product_model} register ${cand.address} in Preview (${review_status}). Click "Save Review Decisions" to store in PostgreSQL.`;
+        return;
+      }
+
+      const { productId, registerId } = activeEditContext;
+      statusEl.textContent = "Saving changes to PostgreSQL...";
+      saveBtn.disabled = true;
+      try {
+        const res = await fetch(`/api/products/${productId}/registers/${registerId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const updated = await parseApiResponse(res, "Update failed");
+        closeEditModal();
+        document.getElementById("dbActionStatus").textContent =
+          `Updated register ${updated.address} (${updated.name}) in ${updated.review_status}_registers table.`;
+        await loadProducts();
+        await loadProductDetails(productId, activeProductName || "");
+      } catch (err) {
+        statusEl.textContent = `Error: ${err.message}`;
+      } finally {
+        saveBtn.disabled = false;
+      }
     }
 
     function escapeHtml(str) {

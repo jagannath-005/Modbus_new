@@ -104,10 +104,15 @@ class PreviewResponse(BaseModel):
 
 
 class CandidateDecision(BaseModel):
-    """Allows the user to confirm, toggle, or edit a candidate before DB commit."""
+    """Allows the user to confirm, choose target table, or edit a candidate before DB commit."""
 
     candidate_id: str
-    is_selected: bool
+    is_selected: bool = True
+    review_status: Literal["accepted", "rejected"] | None = None
+    address: int | None = None
+    address_end: int | None = None
+    register_type: str | None = None
+    function_code: str | None = None
     name: str | None = None
     description: str | None = None
     data_type: str | None = None
@@ -115,8 +120,43 @@ class CandidateDecision(BaseModel):
     scale_factor: str | None = None
     unit: str | None = None
     access_mode: str | None = None
+    default_value: str | None = None
+    range_min: str | None = None
+    range_max: str | None = None
+    range_raw: str | None = None
+    non_volatile: bool | None = None
+    reference_register: int | None = None
+    bit_position: int | None = None
     chapter: str | None = None
     category: str | None = None
+    extra_fields: dict[str, Any] | None = None
+
+
+class RegisterUpdateRequest(BaseModel):
+    """Payload to manually edit a saved register in accepted_registers or rejected_registers."""
+
+    address: int | None = None
+    address_end: int | None = None
+    register_type: str | None = None
+    function_code: str | None = None
+    name: str | None = None
+    description: str | None = None
+    data_type: str | None = None
+    size_words: int | None = None
+    scale_factor: str | None = None
+    unit: str | None = None
+    access_mode: str | None = None
+    default_value: str | None = None
+    range_min: str | None = None
+    range_max: str | None = None
+    range_raw: str | None = None
+    non_volatile: bool | None = None
+    reference_register: int | None = None
+    bit_position: int | None = None
+    chapter: str | None = None
+    category: str | None = None
+    extra_fields: dict[str, Any] | None = None
+    review_status: Literal["accepted", "rejected"] | None = None
 
 
 class CommandDecision(BaseModel):

@@ -498,3 +498,108 @@ def test_support_marker_r_auto_rejected_for_model(test_client, tmp_path: Path):
 
     pm5310_acc = client.get(f"/api/products/{pm5310_id}/accepted-registers").json()
     assert sorted(r["address"] for r in pm5310_acc) == [1837, 1844, 3100]
+
+
+def test_manual_edit_preview_accepted_and_rejected_registers(test_client, tmp_path: Path):
+    """Manual edits + destination choice work in Preview, Accepted table, and Rejected table."""
+    client, _ = test_client
+    csv_path = tmp_path / "manual_edit.csv"
+    csv_path.write_text(
+        "Description,M1,M2,Register,Data Type,Access,Units,Range\n"
+        "Voltage L1,Y,Y,3000,FLOAT32,R,V,0 - 600\n"
+        "Voltage L2,Y,Y,3006,FLOAT32,R,V,0 - 600\n"
+        "Voltage L3,Y,Y,3008,FLOAT32,R,V,0 - 600\n"
+        "Incomplete A,Y,Y,3002,,R,,\n"
+        "Incomplete B,Y,Y,3004,,R,,\n",
+        encoding="utf-8",
+    )
+    with csv_path.open("rb") as f:
+        prev = client.post(
+            "/api/ingest/preview",
+            data={"vendor": "EditVendor", "range_name": "R_Edit", "models": "M1, M2"},
+            files=[("files", (csv_path.name, f, "text/csv"))],
+        ).json()
+
+    assert prev["auto_accepted_registers"] == 6  # Voltage L1..L3 on M1 + M2
+    assert prev["pending_preview_registers"] == 4  # Incomplete A & B on M1 + M2
+
+    # Edit M1's Incomplete A and put it in Accepted; put M1's Incomplete B in Rejected
+    m1_a = next(c for c in prev["candidates"] if c["product_model"] == "M1" and c["address"] == 3002)
+    m1_b = next(c for c in prev["candidates"] if c["product_model"] == "M1" and c["address"] == 3004)
+    m2_a = next(c for c in prev["candidates"] if c["product_model"] == "M2" and c["address"] == 3002)
+    m2_b = next(c for c in prev["candidates"] if c["product_model"] == "M2" and c["address"] == 3004)
+
+    commit_resp = client.post(
+        f"/api/ingest/commit/{prev['job_id']}",
+        json={
+            "decisions": [
+                {
+                    "candidate_id": m1_a["candidate_id"],
+                    "is_selected": True,
+                    "review_status": "accepted",
+                    "name": "Edited Frequency",
+                    "data_type": "FLOAT32",
+                    "unit": "Hz",
+                    "range_raw": "45 - 65",
+                },
+                {
+                    "candidate_id": m1_b["candidate_id"],
+                    "is_selected": True,  # overridden explicitly to rejected
+                    "review_status": "rejected",
+                    "name": "Manually Rejected Row",
+                },
+                {"candidate_id": m2_a["candidate_id"], "is_selected": True, "review_status": "accepted"},
+                {"candidate_id": m2_b["candidate_id"], "is_selected": False, "review_status": "rejected"},
+            ]
+        },
+    )
+    assert commit_resp.status_code == 200, commit_resp.text
+
+    products = {p["model_name"]: p for p in client.get("/api/products").json()}
+    m1_id = products["M1"]["product_id"]
+    m2_id = products["M2"]["product_id"]
+
+    m1_acc = {r["address"]: r for r in client.get(f"/api/products/{m1_id}/accepted-registers").json()}
+    m1_rej = {r["address"]: r for r in client.get(f"/api/products/{m1_id}/rejected-registers").json()}
+    assert m1_acc[3002]["name"] == "Edited Frequency"
+    assert m1_acc[3002]["unit"] == "Hz"
+    assert m1_acc[3002]["range_min"] == "45"
+    assert m1_acc[3002]["range_max"] == "65"
+    assert m1_rej[3004]["name"] == "Manually Rejected Row"
+
+    # Edit M1's saved accepted register (3000 Voltage L1): M2's shared Register 3000 MUST remain unchanged
+    reg_3000 = m1_acc[3000]
+    patch_acc_resp = client.patch(
+        f"/api/products/{m1_id}/registers/{reg_3000['id']}",
+        json={"name": "Voltage L1 Edited", "unit": "kV", "range_raw": "0 - 10"},
+    )
+    assert patch_acc_resp.status_code == 200, patch_acc_resp.text
+    edited_acc = patch_acc_resp.json()
+    assert edited_acc["name"] == "Voltage L1 Edited"
+    assert edited_acc["unit"] == "kV"
+    assert edited_acc["range_max"] == "10"
+    assert edited_acc["review_status"] == "accepted"
+
+    m2_acc = {r["address"]: r for r in client.get(f"/api/products/{m2_id}/accepted-registers").json()}
+    assert m2_acc[3000]["name"] == "Voltage L1"
+    assert m2_acc[3000]["unit"] == "V"
+
+    # Edit M1's rejected register (3004) and move it directly to accepted_registers
+    reg_3004 = m1_rej[3004]
+    patch_rej_resp = client.patch(
+        f"/api/products/{m1_id}/registers/{reg_3004['id']}",
+        json={"name": "Restored Signal", "data_type": "UINT16", "unit": "A", "review_status": "accepted"},
+    )
+    assert patch_rej_resp.status_code == 200, patch_rej_resp.text
+    restored = patch_rej_resp.json()
+    assert restored["review_status"] == "accepted"
+    assert restored["name"] == "Restored Signal"
+
+    assert len(client.get(f"/api/products/{m1_id}/rejected-registers").json()) == 0
+    assert len(client.get(f"/api/products/{m1_id}/accepted-registers").json()) == 5
+
+    ui_html = client.get("/").text
+    assert "editModal" in ui_html
+    assert "openEditPreviewRegister" in ui_html
+    assert "openEditSavedRegister" in ui_html
+    assert "setPreviewDestination" in ui_html

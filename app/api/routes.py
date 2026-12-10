@@ -25,6 +25,7 @@ from app.schemas.ingestion import (
     PreviewResponse,
     ProductSummaryOut,
     RegisterOut,
+    RegisterUpdateRequest,
     ReviewStatusUpdateRequest,
 )
 from app.services.ingestion_service import (
@@ -35,6 +36,7 @@ from app.services.ingestion_service import (
     delete_product_from_db,
     delete_product_register_from_db,
     update_register_review_status,
+    update_saved_register,
 )
 
 router = APIRouter(prefix="/api", tags=["modbus-ingestion"])
@@ -300,6 +302,22 @@ def list_product_commands(
         out.selection_reason = sel_reason
         results.append(out)
     return results
+
+
+@router.patch("/products/{product_id}/registers/{register_id}", response_model=RegisterOut)
+def patch_product_register(
+    product_id: int,
+    register_id: int,
+    payload: RegisterUpdateRequest,
+    db: Session = Depends(get_db),
+) -> RegisterOut:
+    """Manually edit a saved register's values (and optionally move between Accepted/Rejected)."""
+    return update_saved_register(
+        product_id=product_id,
+        register_id=register_id,
+        payload=payload,
+        db=db,
+    )
 
 
 @router.patch("/products/{product_id}/registers/{register_id}/status")

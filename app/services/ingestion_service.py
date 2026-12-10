@@ -29,8 +29,16 @@ from app.schemas.ingestion import (
     FileParseSummary,
     PreviewResponse,
     RegisterCandidateSchema,
+    RegisterOut,
+    RegisterUpdateRequest,
 )
-from app.services.parsers.base import ExtractedCommandCandidate, ExtractedRegisterCandidate
+from app.services.parsers.base import (
+    ExtractedCommandCandidate,
+    ExtractedRegisterCandidate,
+    normalize_access_mode,
+    normalize_data_type,
+    parse_range_bounds,
+)
 from app.services.parsers.excel_parser import parse_excel_file
 from app.services.parsers.llm_fallback import extract_registers_via_llm
 from app.services.parsers.pdf_parser import extract_pdf_pages_text, parse_pdf_file
@@ -274,25 +282,20 @@ def commit_job(
     reg_batch: list[tuple[RegisterCandidateSchema, str]] = []
     for cand in candidates:
         decision = decision_map.get(cand.candidate_id)
+        edited_fields = False
         if decision is not None:
-            cand.is_selected = decision.is_selected
-            for field in (
-                "name",
-                "description",
-                "data_type",
-                "size_words",
-                "scale_factor",
-                "unit",
-                "access_mode",
-                "chapter",
-                "category",
-            ):
-                val = getattr(decision, field)
-                if val is not None:
-                    setattr(cand, field, val)
-        review_status = "accepted" if cand.is_selected else "rejected"
-        if review_status == "accepted" and cand.selection_reason.startswith("missing:"):
-            cand.selection_reason = "user_accepted"
+            edited_fields = _apply_register_edits(cand, decision, decision.model_fields_set)
+            if "review_status" in decision.model_fields_set and decision.review_status is not None:
+                review_status = decision.review_status
+                cand.is_selected = review_status == "accepted"
+            else:
+                cand.is_selected = decision.is_selected
+                review_status = "accepted" if cand.is_selected else "rejected"
+        else:
+            review_status = "accepted" if cand.is_selected else "rejected"
+
+        if review_status == "accepted" and (edited_fields or cand.selection_reason.startswith("missing:")):
+            cand.selection_reason = "user_edited_accepted" if edited_fields else "user_accepted"
         elif review_status == "rejected":
             cand.selection_reason = "user_rejected"
         reg_batch.append((cand, review_status))
@@ -403,31 +406,7 @@ def _persist_records_batch(
     new_registers: list[Register] = []
     for cand, _, content_hash in cand_hashes:
         if content_hash not in reg_by_hash:
-            reg = Register(
-                address=cand.address,
-                address_end=cand.address_end,
-                register_type=cand.register_type,
-                function_code=cand.function_code,
-                name=cand.name,
-                description=cand.description,
-                data_type=cand.data_type,
-                size_words=cand.size_words,
-                scale_factor=cand.scale_factor,
-                unit=cand.unit,
-                access_mode=cand.access_mode,
-                chapter=cand.chapter,
-                category=cand.category,
-                default_value=cand.default_value,
-                range_min=cand.range_min,
-                range_max=cand.range_max,
-                range_raw=cand.range_raw,
-                non_volatile=cand.non_volatile,
-                reference_register=cand.reference_register,
-                bit_position=cand.bit_position,
-                enum_or_bitmask=cand.enum_or_bitmask,
-                extra_fields=cand.extra_fields or None,
-                content_hash=content_hash,
-            )
+            reg = _build_register_row_from_candidate(cand, content_hash)
             new_registers.append(reg)
             reg_by_hash[content_hash] = reg
 
@@ -668,6 +647,253 @@ def update_register_review_status(
 
     db.commit()
     return {"status": "updated", "product_id": product_id, "register_id": register_id, "review_status": review_status}
+
+
+_EDITABLE_OPTIONAL_STR_FIELDS = (
+    "function_code",
+    "description",
+    "scale_factor",
+    "unit",
+    "default_value",
+    "range_min",
+    "range_max",
+    "range_raw",
+    "chapter",
+)
+_EDITABLE_INT_FIELDS = ("address_end", "size_words", "reference_register", "bit_position")
+
+
+def _apply_register_edits(
+    cand: RegisterCandidateSchema,
+    patch: Any,
+    fields_set: set[str],
+) -> bool:
+    """Apply explicit user edits to a RegisterCandidateSchema; returns True if any value field changed."""
+    changed = False
+    if "address" in fields_set and patch.address is not None:
+        if patch.address < 0:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Address must be >= 0.")
+        cand.address = int(patch.address)
+        changed = True
+    if "name" in fields_set and patch.name is not None:
+        cleaned_name = patch.name.strip()
+        if not cleaned_name:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Register name cannot be empty.")
+        cand.name = cleaned_name[:255]
+        changed = True
+    if "register_type" in fields_set and patch.register_type is not None:
+        rtype = patch.register_type.strip().lower()
+        if rtype not in ("holding", "input", "coil", "discrete_input"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="register_type must be holding, input, coil, or discrete_input.",
+            )
+        cand.register_type = rtype
+        changed = True
+    if "category" in fields_set and patch.category is not None:
+        cat = patch.category.strip().lower()
+        if cat:
+            cand.category = cat[:64]
+            changed = True
+    if "data_type" in fields_set:
+        raw_dt = (patch.data_type or "").strip()
+        cand.data_type = (normalize_data_type(raw_dt) or raw_dt.upper()[:64]) if raw_dt else None
+        changed = True
+    if "access_mode" in fields_set:
+        raw_acc = (patch.access_mode or "").strip()
+        cand.access_mode = (normalize_access_mode(raw_acc) or raw_acc.upper()[:16]) if raw_acc else None
+        changed = True
+    for field in _EDITABLE_OPTIONAL_STR_FIELDS:
+        if field in fields_set:
+            raw = getattr(patch, field)
+            cleaned = str(raw).strip() if raw is not None else ""
+            cand_val = cleaned or None
+            if field in ("function_code", "scale_factor", "unit", "range_min", "range_max", "chapter") and cand_val:
+                limit = 255 if field == "chapter" else (64 if field in ("scale_factor", "unit", "range_min", "range_max") else 32)
+                cand_val = cand_val[:limit]
+            setattr(cand, field, cand_val)
+            changed = True
+    for field in _EDITABLE_INT_FIELDS:
+        if field in fields_set:
+            setattr(cand, field, getattr(patch, field))
+            changed = True
+    if "non_volatile" in fields_set:
+        cand.non_volatile = patch.non_volatile
+        changed = True
+    if "extra_fields" in fields_set:
+        cleaned_extras = {
+            str(k): v
+            for k, v in (patch.extra_fields or {}).items()
+            if v is not None and str(v).strip() != ""
+        }
+        cand.extra_fields = cleaned_extras
+        changed = True
+    if "range_raw" in fields_set and "range_min" not in fields_set and "range_max" not in fields_set:
+        r_min, r_max, r_raw = parse_range_bounds(cand.range_raw)
+        cand.range_min = r_min
+        cand.range_max = r_max
+        cand.range_raw = r_raw
+    return changed
+
+
+def _build_register_row_from_candidate(cand: RegisterCandidateSchema, content_hash: str) -> Register:
+    return Register(
+        address=cand.address,
+        address_end=cand.address_end,
+        register_type=cand.register_type,
+        function_code=cand.function_code,
+        name=cand.name,
+        description=cand.description,
+        data_type=cand.data_type,
+        size_words=cand.size_words,
+        scale_factor=cand.scale_factor,
+        unit=cand.unit,
+        access_mode=cand.access_mode,
+        chapter=cand.chapter,
+        category=cand.category,
+        default_value=cand.default_value,
+        range_min=cand.range_min,
+        range_max=cand.range_max,
+        range_raw=cand.range_raw,
+        non_volatile=cand.non_volatile,
+        reference_register=cand.reference_register,
+        bit_position=cand.bit_position,
+        enum_or_bitmask=cand.enum_or_bitmask,
+        extra_fields=cand.extra_fields or None,
+        content_hash=content_hash,
+    )
+
+
+def update_saved_register(
+    product_id: int,
+    register_id: int,
+    payload: RegisterUpdateRequest,
+    db: Session,
+) -> RegisterOut:
+    """
+    Manually edit a saved register's values (and optionally its Accepted/Rejected destination).
+
+    Uses content-hash copy-on-edit so modifying one product never mutates shared Register rows
+    for other models.
+    """
+    product = db.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
+
+    source_link = db.scalar(
+        select(AcceptedRegister).where(
+            AcceptedRegister.product_id == product_id,
+            AcceptedRegister.register_id == register_id,
+        )
+    )
+    current_status = "accepted"
+    if source_link is None:
+        source_link = db.scalar(
+            select(RejectedRegister).where(
+                RejectedRegister.product_id == product_id,
+                RejectedRegister.register_id == register_id,
+            )
+        )
+        current_status = "rejected"
+    if source_link is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Register link not found.")
+
+    reg = db.get(Register, register_id)
+    if reg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Register definition not found.")
+
+    cand = RegisterCandidateSchema(
+        candidate_id=f"edit_{register_id}",
+        product_model=product.model_name,
+        source_file="manual_edit",
+        source_location=f"product:{product_id}:reg:{register_id}",
+        address=reg.address,
+        address_end=reg.address_end,
+        register_type=reg.register_type,
+        function_code=reg.function_code,
+        name=reg.name,
+        description=reg.description,
+        data_type=reg.data_type,
+        size_words=reg.size_words,
+        scale_factor=reg.scale_factor,
+        unit=reg.unit,
+        access_mode=reg.access_mode,
+        chapter=reg.chapter,
+        category=reg.category,
+        default_value=reg.default_value,
+        range_min=reg.range_min,
+        range_max=reg.range_max,
+        range_raw=reg.range_raw,
+        non_volatile=reg.non_volatile,
+        reference_register=reg.reference_register,
+        bit_position=reg.bit_position,
+        enum_or_bitmask=reg.enum_or_bitmask,
+        extra_fields=dict(reg.extra_fields or {}),
+    )
+    edited_values = _apply_register_edits(cand, payload, payload.model_fields_set)
+    target_status = payload.review_status or current_status
+    new_hash = compute_register_content_hash(cand)
+
+    target_reg = db.scalar(select(Register).where(Register.content_hash == new_hash))
+    if target_reg is None:
+        target_reg = _build_register_row_from_candidate(cand, new_hash)
+        db.add(target_reg)
+        db.flush()
+
+    target_cls = AcceptedRegister if target_status == "accepted" else RejectedRegister
+    opposite_cls = RejectedRegister if target_status == "accepted" else AcceptedRegister
+
+    if edited_values and target_status == "accepted":
+        new_reason = "user_edited"
+    elif target_status != current_status:
+        new_reason = "user_accepted" if target_status == "accepted" else "user_rejected"
+    else:
+        new_reason = "user_edited" if edited_values else source_link.selection_reason
+
+    if target_reg.id == register_id and target_status == current_status:
+        source_link.selection_reason = new_reason
+    else:
+        job_id = source_link.job_id
+        support_marker = source_link.support_marker
+        overrides = source_link.product_overrides
+        db.delete(source_link)
+        db.flush()
+
+        db.execute(
+            delete(opposite_cls).where(
+                opposite_cls.product_id == product_id,
+                opposite_cls.register_id == target_reg.id,
+            )
+        )
+        existing_target = db.scalar(
+            select(target_cls).where(
+                target_cls.product_id == product_id,
+                target_cls.register_id == target_reg.id,
+            )
+        )
+        if existing_target is None:
+            db.add(
+                target_cls(
+                    product_id=product_id,
+                    register_id=target_reg.id,
+                    job_id=job_id,
+                    selection_reason=new_reason[:118],
+                    support_marker=support_marker,
+                    product_overrides=overrides,
+                )
+            )
+        else:
+            existing_target.selection_reason = new_reason[:118]
+
+    db.flush()
+    _cleanup_orphaned_definitions(db)
+    db.commit()
+    db.refresh(target_reg)
+
+    out = RegisterOut.model_validate(target_reg)
+    out.review_status = target_status
+    out.selection_reason = new_reason[:118]
+    return out
 
 
 def compute_register_content_hash(cand: RegisterCandidateSchema) -> str:
