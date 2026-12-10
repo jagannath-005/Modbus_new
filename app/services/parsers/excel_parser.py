@@ -161,6 +161,14 @@ def parse_excel_file(
                     reference_tables.setdefault("references", []).append(entry)
 
         if not found_any_table and any(any(c is not None and str(c).strip() for c in r) for r in rows):
+            sheet_lower = sheet_name.lower()
+            looks_like_reg_sheet = any(
+                kw in sheet_lower
+                for kw in ("register", "coil", "holding", "input", "discrete", "modbus", "map", "point", "table", "sheet")
+            )
+            if registers and not looks_like_reg_sheet:
+                warnings.append(f"Sheet '{sheet_name}' skipped: no register/coil/command table header detected.")
+                continue
             sheet_fallback = detected_models if (not requested and detected_models) else fallback_models
             llm_regs, llm_warns = extract_tabular_sheet_via_llm(
                 sheet_name=sheet_name,

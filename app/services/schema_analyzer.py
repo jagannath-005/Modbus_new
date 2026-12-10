@@ -1,4 +1,5 @@
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import re
@@ -107,6 +108,7 @@ def analyze_register_groups(
         by_group.setdefault((cand.source_file, cand.register_type), []).append(cand)
 
     reports: dict[tuple[str, str], ImportantFieldsReport] = {}
+    group_specs: list[dict[str, Any]] = []
     for (source_file, reg_type), rows in by_group.items():
         non_reserved = [
             r
@@ -129,34 +131,67 @@ def analyze_register_groups(
         coverage = _compute_fill_rates(pool, candidate_fields, is_register_field_populated)
         samples = [_register_sample(r, extra_keys) for r in pool[:5]]
         group_label = f"{source_file} :: {reg_type}"
+        group_specs.append({
+            "key": (source_file, reg_type),
+            "label": group_label,
+            "pool_len": len(pool),
+            "coverage": coverage,
+            "samples": samples,
+            "mandatory": mandatory,
+            "priority_list": priority_list,
+            "extra_keys": extra_keys,
+        })
 
-        llm_result = _try_llm_select_important_fields(
-            table_group=group_label,
-            row_count=len(pool),
-            coverage=coverage,
-            samples=samples,
-            mandatory=mandatory,
-        )
+    settings = get_settings()
+    llm_results: dict[tuple[str, str], ImportantFieldsReport | None] = {}
+    if settings.llm_api_key and settings.llm_api_key.strip() and len(group_specs) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(group_specs))) as pool_exec:
+            futs = {
+                spec["key"]: pool_exec.submit(
+                    _try_llm_select_important_fields,
+                    table_group=spec["label"],
+                    row_count=spec["pool_len"],
+                    coverage=spec["coverage"],
+                    samples=spec["samples"],
+                    mandatory=spec["mandatory"],
+                )
+                for spec in group_specs
+            }
+            for k, fut in futs.items():
+                llm_results[k] = fut.result()
+    else:
+        for spec in group_specs:
+            llm_results[spec["key"]] = _try_llm_select_important_fields(
+                table_group=spec["label"],
+                row_count=spec["pool_len"],
+                coverage=spec["coverage"],
+                samples=spec["samples"],
+                mandatory=spec["mandatory"],
+            )
+
+    for spec in group_specs:
+        k = spec["key"]
+        llm_result = llm_results.get(k)
         if llm_result is not None:
-            reports[(source_file, reg_type)] = llm_result
+            reports[k] = llm_result
             continue
 
         selected = _select_fields_by_schema_profile(
-            coverage=coverage,
-            priority_order=priority_list,
-            mandatory=mandatory,
-            extra_fields=[f"extra:{k}" for k in extra_keys],
+            coverage=spec["coverage"],
+            priority_order=spec["priority_list"],
+            mandatory=spec["mandatory"],
+            extra_fields=[f"extra:{ek}" for ek in spec["extra_keys"]],
         )
         readable_extra = [f[6:] if f.startswith("extra:") else f for f in selected]
-        reports[(source_file, reg_type)] = ImportantFieldsReport(
-            table_group=group_label,
+        reports[k] = ImportantFieldsReport(
+            table_group=spec["label"],
             important_fields=selected,
             analysis_method="heuristic",
             rationale=(
                 f"Auto-selected {len(selected)} core/high-coverage fields (>=55% populated across "
-                f"{len(pool)} valid {group_label} rows): {', '.join(readable_extra)}."
+                f"{spec['pool_len']} valid {spec['label']} rows): {', '.join(readable_extra)}."
             ),
-            field_coverage=coverage,
+            field_coverage=spec["coverage"],
         )
     return reports
 
@@ -324,7 +359,7 @@ def _try_llm_select_important_fields(
                 ],
                 "temperature": 0,
             },
-            timeout=20.0,
+            timeout=8.0,
         )
         resp.raise_for_status()
         parsed = json.loads(resp.json()["choices"][0]["message"]["content"])

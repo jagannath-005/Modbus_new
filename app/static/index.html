@@ -420,7 +420,7 @@
       if (!res.ok) {
         const base = data.detail || fallbackMsg;
         if (res.status >= 500) {
-          throw new Error(`${base} (HTTP ${res.status} — ensure PostgreSQL container is running: docker compose up -d)`);
+          throw new Error(`${base} (HTTP ${res.status} — server error, memory limit, or request timeout; check logs or retry)`);
         }
         throw new Error(base);
       }

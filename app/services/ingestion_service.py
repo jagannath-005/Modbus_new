@@ -6,7 +6,7 @@ from typing import Any, Sequence
 import uuid
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -135,6 +135,8 @@ async def create_preview_job(
 
     triaged_candidates, reg_reports = select_and_classify_candidates(raw_candidates)
     triaged_commands, cmd_report = select_and_classify_commands(raw_commands)
+    raw_candidates.clear()
+    raw_commands.clear()
 
     analysis_list = [r.to_dict() for r in reg_reports.values()]
     if cmd_report is not None:
@@ -391,29 +393,60 @@ def _persist_records_batch(
             )
     db.flush()
 
-    # Batch-upsert Register rows
+    # Batch-upsert Register rows using lightweight SQLAlchemy Core inserts
     cand_hashes = [
         (cand, rev_status, compute_register_content_hash(cand))
         for cand, rev_status in register_items
     ]
     unique_hashes = list({h for _, _, h in cand_hashes})
-    reg_by_hash: dict[str, Register] = {}
-    for i in range(0, len(unique_hashes), 1000):
-        chunk = unique_hashes[i : i + 1000]
-        for reg in db.scalars(select(Register).where(Register.content_hash.in_(chunk))).all():
-            reg_by_hash[reg.content_hash] = reg
+    reg_id_by_hash: dict[str, int] = {}
+    for i in range(0, len(unique_hashes), 800):
+        chunk = unique_hashes[i : i + 800]
+        for reg_id, chash in db.execute(
+            select(Register.id, Register.content_hash).where(Register.content_hash.in_(chunk))
+        ).all():
+            reg_id_by_hash[chash] = reg_id
 
-    new_registers: list[Register] = []
+    new_reg_dicts: list[dict[str, Any]] = []
+    seen_new_hashes: set[str] = set()
     for cand, _, content_hash in cand_hashes:
-        if content_hash not in reg_by_hash:
-            reg = _build_register_row_from_candidate(cand, content_hash)
-            new_registers.append(reg)
-            reg_by_hash[content_hash] = reg
+        if content_hash not in reg_id_by_hash and content_hash not in seen_new_hashes:
+            seen_new_hashes.add(content_hash)
+            new_reg_dicts.append(
+                {
+                    "address": cand.address,
+                    "address_end": cand.address_end,
+                    "register_type": cand.register_type,
+                    "function_code": cand.function_code,
+                    "name": cand.name,
+                    "description": cand.description,
+                    "data_type": cand.data_type,
+                    "size_words": cand.size_words,
+                    "scale_factor": cand.scale_factor,
+                    "unit": cand.unit,
+                    "access_mode": cand.access_mode,
+                    "chapter": cand.chapter,
+                    "category": cand.category,
+                    "default_value": cand.default_value,
+                    "range_min": cand.range_min,
+                    "range_max": cand.range_max,
+                    "range_raw": cand.range_raw,
+                    "non_volatile": cand.non_volatile,
+                    "reference_register": cand.reference_register,
+                    "bit_position": cand.bit_position,
+                    "enum_or_bitmask": cand.enum_or_bitmask,
+                    "extra_fields": cand.extra_fields or None,
+                    "content_hash": content_hash,
+                }
+            )
 
-    registers_upserted = len(new_registers)
-    if new_registers:
-        db.add_all(new_registers)
-        db.flush()
+    registers_upserted = len(new_reg_dicts)
+    for i in range(0, len(new_reg_dicts), 1000):
+        chunk = new_reg_dicts[i : i + 1000]
+        for reg_id, chash in db.execute(
+            insert(Register).returning(Register.id, Register.content_hash), chunk
+        ).all():
+            reg_id_by_hash[chash] = reg_id
 
     # Upsert AcceptedRegister & RejectedRegister into separate PostgreSQL tables
     product_ids = [p.id for p in products_by_model.values()]
@@ -426,7 +459,7 @@ def _persist_records_batch(
         opposite_cls=RejectedRegister,
         items=accepted_items,
         products_by_model=products_by_model,
-        reg_by_hash=reg_by_hash,
+        reg_id_by_hash=reg_id_by_hash,
         product_ids=product_ids,
         job_id=job_id,
     )
@@ -436,7 +469,7 @@ def _persist_records_batch(
         opposite_cls=AcceptedRegister,
         items=rejected_items,
         products_by_model=products_by_model,
-        reg_by_hash=reg_by_hash,
+        reg_id_by_hash=reg_id_by_hash,
         product_ids=product_ids,
         job_id=job_id,
     )
@@ -544,61 +577,73 @@ def _upsert_register_bucket(
     opposite_cls: type[AcceptedRegister] | type[RejectedRegister],
     items: list[tuple[RegisterCandidateSchema, str]],
     products_by_model: dict[str, Product],
-    reg_by_hash: dict[str, Register],
+    reg_id_by_hash: dict[str, int],
     product_ids: list[int],
     job_id: uuid.UUID,
 ) -> int:
-    """Upsert register links into either accepted_registers or rejected_registers and prune opposite."""
+    """Upsert register links into accepted_registers or rejected_registers via Core bulk ops."""
     if not items:
         return 0
 
-    existing: dict[tuple[int, int], Any] = {}
+    existing_ids: dict[tuple[int, int], int] = {}
     if product_ids:
-        for rel in db.scalars(select(target_cls).where(target_cls.product_id.in_(product_ids))).all():
-            existing[(rel.product_id, rel.register_id)] = rel
+        for row_id, pid, rid in db.execute(
+            select(target_cls.id, target_cls.product_id, target_cls.register_id).where(
+                target_cls.product_id.in_(product_ids)
+            )
+        ).all():
+            existing_ids[(pid, rid)] = row_id
 
-    to_add = []
-    saved = 0
-    move_pairs: list[tuple[int, int]] = []
+    to_add: list[dict[str, Any]] = []
+    seen_new: set[tuple[int, int]] = set()
+    updates_by_meta: dict[tuple[str, str | None], list[int]] = {}
+    opposite_by_prod: dict[int, list[int]] = {}
 
     for cand, content_hash in items:
-        product = products_by_model[cand.product_model]
-        register = reg_by_hash[content_hash]
-        rel_key = (product.id, register.id)
-        move_pairs.append(rel_key)
-        existing_rel = existing.get(rel_key)
-        if existing_rel is None:
-            new_rel = target_cls(
-                product_id=product.id,
-                register_id=register.id,
-                job_id=job_id,
-                selection_reason=cand.selection_reason[:118],
-                support_marker=cand.support_marker,
-            )
-            to_add.append(new_rel)
-            existing[rel_key] = new_rel
-            saved += 1
-        else:
-            existing_rel.job_id = job_id
-            existing_rel.selection_reason = cand.selection_reason[:118]
-            existing_rel.support_marker = cand.support_marker
+        pid = products_by_model[cand.product_model].id
+        rid = reg_id_by_hash[content_hash]
+        rel_key = (pid, rid)
+        opposite_by_prod.setdefault(pid, []).append(rid)
 
-    if to_add:
-        db.add_all(to_add)
+        reason = cand.selection_reason[:118]
+        existing_id = existing_ids.get(rel_key)
+        if existing_id is None:
+            if rel_key not in seen_new:
+                seen_new.add(rel_key)
+                to_add.append(
+                    {
+                        "product_id": pid,
+                        "register_id": rid,
+                        "job_id": job_id,
+                        "selection_reason": reason,
+                        "support_marker": cand.support_marker,
+                    }
+                )
+        else:
+            updates_by_meta.setdefault((reason, cand.support_marker), []).append(existing_id)
+
+    for i in range(0, len(to_add), 2000):
+        db.execute(insert(target_cls), to_add[i : i + 2000])
+
+    for (reason, marker), row_ids in updates_by_meta.items():
+        for i in range(0, len(row_ids), 800):
+            db.execute(
+                update(target_cls)
+                .where(target_cls.id.in_(row_ids[i : i + 800]))
+                .values(job_id=job_id, selection_reason=reason, support_marker=marker)
+            )
 
     # Remove any matching rows in the opposite table so a register is never in both
-    opposite_by_prod: dict[int, list[int]] = {}
-    for pid, rid in move_pairs:
-        opposite_by_prod.setdefault(pid, []).append(rid)
     for pid, rids in opposite_by_prod.items():
-        db.execute(
-            delete(opposite_cls).where(
-                opposite_cls.product_id == pid,
-                opposite_cls.register_id.in_(rids),
+        for i in range(0, len(rids), 800):
+            db.execute(
+                delete(opposite_cls).where(
+                    opposite_cls.product_id == pid,
+                    opposite_cls.register_id.in_(rids[i : i + 800]),
+                )
             )
-        )
 
-    return saved
+    return len(to_add)
 
 
 def update_register_review_status(

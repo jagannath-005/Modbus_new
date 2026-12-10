@@ -24,6 +24,27 @@ from app.services.parsers.tabular import (
 )
 
 _REGISTER_TOKEN_RE = re.compile(r"(?:0x[0-9a-fA-F]+|\b\d{1,5}\b)")
+_NON_REGISTER_SHEET_NAMES = {
+    "revision",
+    "revisions",
+    "changelog",
+    "history",
+    "about",
+    "cover",
+    "toc",
+    "table of contents",
+    "contents",
+    "legend",
+    "references",
+    "reference",
+    "glossary",
+    "notes",
+    "alarm attributes",
+    "event codes",
+    "data types",
+    "unit codes",
+    "units codes",
+}
 _EXCEL_CHUNK_SIZE = 40
 _EXCEL_MAX_FALLBACK_ROWS = 200
 _EXCEL_HEADER_PREVIEW_ROWS = 15
@@ -311,6 +332,9 @@ def extract_tabular_sheet_via_llm(
     """
     settings = get_settings()
     if not settings.llm_fallback_enabled or not settings.llm_api_key or not settings.llm_api_key.strip():
+        return [], []
+
+    if re.sub(r"[\s_-]+", " ", sheet_name.strip().lower()) in _NON_REGISTER_SHEET_NAMES:
         return [], []
 
     non_empty_rows = [(idx, row) for idx, row in enumerate(rows) if any(clean_str(c) is not None for c in row)]
