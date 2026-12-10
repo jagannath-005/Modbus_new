@@ -1,0 +1,24 @@
+# Environment secrets (contains API keys)
+.env
+.env.local
+
+# Uploaded files & local databases
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments & IDE files
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store

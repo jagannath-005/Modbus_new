@@ -1,0 +1,394 @@
+from pathlib import Path
+import re
+from typing import Any
+
+import pdfplumber
+import pymupdf
+
+from app.services.parsers.base import (
+    ExtractedCommandCandidate,
+    ExtractedRegisterCandidate,
+    clean_str,
+    parse_address_value,
+)
+from app.services.parsers.tabular import (
+    classify_header_row,
+    parse_coil_row,
+    parse_command_row,
+    parse_data_type_ref_row,
+    parse_reference_key_meaning_row,
+    parse_register_row,
+    parse_unit_code_ref_row,
+    select_product_columns,
+)
+
+
+def parse_pdf_file(
+    file_path: Path,
+    product_model: str,
+    requested_models: list[str] | None = None,
+) -> tuple[
+    list[ExtractedRegisterCandidate],
+    list[ExtractedCommandCandidate],
+    dict[str, list[dict[str, Any]]],
+    list[str],
+    list[int],
+    list[str],
+]:
+    """
+    Extract Modbus register, coil, command, and reference tables from single-product or multi-model PDFs.
+
+    Returns:
+        (registers, commands, reference_tables, detected_models, low_confidence_pages, warnings)
+    """
+    requested = [m.strip() for m in (requested_models or []) if m.strip()]
+    fallback_models = [product_model]
+
+    registers: list[ExtractedRegisterCandidate] = []
+    commands: list[ExtractedCommandCandidate] = []
+    reference_tables: dict[str, list[dict[str, Any]]] = {}
+    detected_models: list[str] = []
+    low_confidence_pages: list[int] = []
+    warnings: list[str] = []
+
+    current_chapter: str | None = None
+    active_mode: str | None = None
+    active_field_cols: dict[str, int] | None = None
+    active_product_cols: dict[int, str] = {}
+    active_extra_cols: dict[int, str] = {}
+    cur_cat: str | None = None
+    cur_sub1: str | None = None
+    cur_sub2: str | None = None
+    cur_subsystem: str | None = None
+
+    doc = pymupdf.open(str(file_path))
+    try:
+        page_texts = [doc[i].get_text("text") for i in range(len(doc))]
+        page_lines = [_extract_page_lines_with_y(doc[i]) for i in range(len(doc))]
+    finally:
+        doc.close()
+
+    with pdfplumber.open(str(file_path)) as pdf:
+        for page_num, page in enumerate(pdf.pages, start=1):
+            page_text = page_texts[page_num - 1] if page_num - 1 < len(page_texts) else ""
+            lines_on_page = page_lines[page_num - 1] if page_num - 1 < len(page_lines) else []
+
+            top_heading = _detect_section_heading_from_lines([text for _, _, text in lines_on_page[:12]])
+            if top_heading:
+                current_chapter = top_heading
+
+            extracted_tables = _extract_page_tables_with_fallback(page, page_text)
+            page_had_structured_data = False
+            prev_table_bottom = 0.0
+
+            for table_idx, (table_bbox, raw_table) in enumerate(extracted_tables):
+                cleaned_rows = [
+                    [cell.strip() if isinstance(cell, str) else cell for cell in row]
+                    for row in raw_table
+                    if row and any(cell is not None and str(cell).strip() for cell in row)
+                ]
+                if not cleaned_rows:
+                    continue
+
+                table_top = float(table_bbox[1]) if table_bbox else prev_table_bottom
+                table_bottom = float(table_bbox[3]) if table_bbox else prev_table_bottom
+                above_lines = [
+                    text
+                    for y0, y1, text in lines_on_page
+                    if prev_table_bottom - 4 <= y0 and y1 <= table_top + 6
+                ]
+                table_heading = _detect_section_heading_from_lines(above_lines)
+                if table_heading:
+                    current_chapter = table_heading
+                prev_table_bottom = max(prev_table_bottom, table_bottom)
+
+                section_label = current_chapter or f"Page {page_num}"
+                prev_mode = active_mode
+                header_match = _find_table_header_with_mode(
+                    rows=cleaned_rows,
+                    requested_models=requested,
+                    section_hint=section_label,
+                )
+
+                if header_match is not None:
+                    header_idx, mode, field_cols, product_cols, active_extra_cols = header_match
+                    active_mode = mode
+                    active_field_cols = field_cols
+                    active_product_cols = select_product_columns(product_cols, requested)
+                    for m_name in active_product_cols.values():
+                        if m_name not in detected_models:
+                            detected_models.append(m_name)
+                    is_continued = mode == prev_mode and "continued" in section_label.lower()
+                    if not is_continued:
+                        cur_cat = cur_sub1 = cur_sub2 = cur_subsystem = None
+                    data_rows = cleaned_rows[header_idx + 1 :]
+                elif (
+                    active_mode
+                    and active_field_cols
+                    and _looks_like_continuation_row(cleaned_rows[0], active_mode, active_field_cols)
+                ):
+                    mode = active_mode
+                    field_cols = active_field_cols
+                    product_cols = active_product_cols
+                    data_rows = cleaned_rows
+                else:
+                    # Non-Modbus summary/comms tables reset previous continuation context if unrelated
+                    continue
+
+                effective_fallback = detected_models if detected_models else fallback_models
+                effective_product_cols = (
+                    select_product_columns(product_cols, requested) if header_match is not None else active_product_cols
+                )
+
+                for row_offset, row in enumerate(data_rows, start=1):
+                    # Check mid-table header transitions cleanly
+                    if header_match is not None or active_mode:
+                        nested = classify_header_row(
+                            row=row,
+                            all_rows=data_rows,
+                            row_idx=row_offset - 1,
+                            requested_models=requested,
+                            section_hint=section_label,
+                        )
+                        if nested is not None:
+                            mode, field_cols, nested_pcols, active_extra_cols = nested
+                            active_mode = mode
+                            active_field_cols = field_cols
+                            active_product_cols = select_product_columns(nested_pcols, requested)
+                            effective_product_cols = active_product_cols
+                            for m_name in active_product_cols.values():
+                                if m_name not in detected_models:
+                                    detected_models.append(m_name)
+                            cur_cat = cur_sub1 = cur_sub2 = cur_subsystem = None
+                            continue
+
+                    loc = f"page:{page_num}:table:{table_idx + 1}:row:{row_offset}"
+
+                    if mode == "registers":
+                        reg_items, cur_cat, cur_sub1, cur_sub2 = parse_register_row(
+                            row=row,
+                            source_file=file_path.name,
+                            source_location=loc,
+                            section_label=section_label,
+                            field_cols=field_cols,
+                            product_cols=effective_product_cols,
+                            fallback_models=effective_fallback,
+                            cur_cat=cur_cat,
+                            cur_sub1=cur_sub1,
+                            cur_sub2=cur_sub2,
+                            extra_cols=active_extra_cols,
+                            extraction_method="pdf_table",
+                            confidence=0.95,
+                        )
+                        if reg_items:
+                            registers.extend(reg_items)
+                            page_had_structured_data = True
+
+                    elif mode == "coils":
+                        coil_items, cur_cat, cur_sub1, cur_sub2 = parse_coil_row(
+                            row=row,
+                            source_file=file_path.name,
+                            source_location=loc,
+                            section_label=section_label,
+                            field_cols=field_cols,
+                            product_cols=effective_product_cols,
+                            fallback_models=effective_fallback,
+                            cur_cat=cur_cat,
+                            cur_sub1=cur_sub1,
+                            cur_sub2=cur_sub2,
+                            extra_cols=active_extra_cols,
+                            extraction_method="pdf_table",
+                            confidence=0.95,
+                        )
+                        if coil_items:
+                            registers.extend(coil_items)
+                            page_had_structured_data = True
+
+                    elif mode == "commands":
+                        cmd_items, cur_subsystem = parse_command_row(
+                            row=row,
+                            source_file=file_path.name,
+                            source_location=loc,
+                            field_cols=field_cols,
+                            product_cols=effective_product_cols,
+                            fallback_models=effective_fallback,
+                            cur_subsystem=cur_subsystem,
+                            default_subsystem=section_label,
+                            extra_cols=active_extra_cols,
+                        )
+                        if cmd_items:
+                            commands.extend(cmd_items)
+                            page_had_structured_data = True
+
+                    elif mode == "data_types_ref":
+                        entry = parse_data_type_ref_row(row, field_cols)
+                        if entry:
+                            reference_tables.setdefault("data_types", []).append(entry)
+                            page_had_structured_data = True
+
+                    elif mode == "unit_codes_ref":
+                        entry = parse_unit_code_ref_row(row, field_cols)
+                        if entry:
+                            reference_tables.setdefault("unit_codes", []).append(entry)
+                            page_had_structured_data = True
+
+                    elif mode == "references_ref":
+                        entry = parse_reference_key_meaning_row(row, field_cols)
+                        if entry:
+                            reference_tables.setdefault("references", []).append(entry)
+                            page_had_structured_data = True
+
+            if not page_had_structured_data and _page_looks_like_register_text(page_text):
+                low_confidence_pages.append(page_num)
+
+    if not detected_models and (registers or commands):
+        detected_models = list(dict.fromkeys(r.product_model for r in registers) or dict.fromkeys(c.product_model for c in commands))
+
+    if low_confidence_pages:
+        warnings.append(
+            f"PDF '{file_path.name}' had unstructured register-like text on pages {low_confidence_pages}."
+        )
+
+    return registers, commands, reference_tables, detected_models, low_confidence_pages, warnings
+
+
+def extract_pdf_pages_text(file_path: Path, page_numbers: list[int]) -> dict[int, str]:
+    """Return raw text for requested 1-based page numbers (used by optional LLM fallback)."""
+    result: dict[int, str] = {}
+    doc = pymupdf.open(str(file_path))
+    try:
+        for page_num in page_numbers:
+            if 1 <= page_num <= len(doc):
+                result[page_num] = doc[page_num - 1].get_text("text")
+    finally:
+        doc.close()
+    return result
+
+
+def _extract_page_lines_with_y(page: pymupdf.Page) -> list[tuple[float, float, str]]:
+    lines: list[tuple[float, float, str]] = []
+    data = page.get_text("dict")
+    for block in data.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for ln in block.get("lines", []):
+            spans = ln.get("spans", [])
+            text = "".join(s.get("text", "") for s in spans).strip()
+            if text:
+                bbox = ln.get("bbox", (0, 0, 0, 0))
+                lines.append((float(bbox[1]), float(bbox[3]), text))
+    lines.sort(key=lambda item: item[0])
+    return lines
+
+
+def _extract_page_tables_with_fallback(
+    page: pdfplumber.page.Page,
+    page_text: str,
+) -> list[tuple[tuple[float, float, float, float] | None, list[list[Any]]]]:
+    tables = page.find_tables() or []
+    results = [(t.bbox, t.extract()) for t in tables if t.extract()]
+    if _tables_have_recognizable_modbus_header(results, page_text):
+        return results
+
+    if not _page_looks_like_register_text(page_text):
+        return results
+
+    for settings in (
+        {"vertical_strategy": "text", "horizontal_strategy": "lines"},
+        {"vertical_strategy": "text", "horizontal_strategy": "text"},
+    ):
+        alt_tables = page.find_tables(table_settings=settings) or []
+        alt_results = [(t.bbox, t.extract()) for t in alt_tables if t.extract()]
+        if _tables_have_recognizable_modbus_header(alt_results, page_text):
+            return alt_results
+
+    return results
+
+
+def _tables_have_recognizable_modbus_header(
+    tables: list[tuple[tuple[float, float, float, float] | None, list[list[Any]]]],
+    page_text: str,
+) -> bool:
+    if not tables:
+        return False
+    for _, raw in tables:
+        cleaned = [[clean_str(c) for c in row] for row in raw if row and any(clean_str(c) for c in row)]
+        if not cleaned:
+            continue
+        if _find_table_header_with_mode(cleaned, [], page_text) is not None:
+            return True
+    return False
+
+
+def _find_table_header_with_mode(
+    rows: list[list[str | None]],
+    requested_models: list[str],
+    section_hint: str | None,
+) -> tuple[int, str, dict[str, int], dict[int, str], dict[int, str]] | None:
+    for idx in range(min(len(rows), 5)):
+        detected = classify_header_row(
+            row=rows[idx],
+            all_rows=rows,
+            row_idx=idx,
+            requested_models=requested_models,
+            section_hint=section_hint,
+        )
+        if detected is not None:
+            mode, field_cols, product_cols, extra_cols = detected
+            return idx, mode, field_cols, product_cols, extra_cols
+    return None
+
+
+def _looks_like_continuation_row(
+    row: list[str | None],
+    mode: str,
+    field_cols: dict[str, int],
+) -> bool:
+    if mode in ("registers", "coils"):
+        addr_idx = field_cols.get("coil_address") if mode == "coils" else None
+        if addr_idx is None:
+            addr_idx = field_cols.get("address")
+        if addr_idx is None or addr_idx >= len(row):
+            return False
+        addr, _, _ = parse_address_value(row[addr_idx])
+        return addr is not None
+    if mode == "commands":
+        cmd_idx = field_cols.get("command_number")
+        if cmd_idx is None or cmd_idx >= len(row):
+            return False
+        cmd_num, _, _ = parse_address_value(row[cmd_idx])
+        return cmd_num is not None
+    return False
+
+
+def _detect_section_heading_from_lines(lines: list[str]) -> str | None:
+    # Prefer the closest (bottom-most) matching heading directly above a table
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped or len(stripped) < 4 or len(stripped) > 120:
+            continue
+        if re.match(
+            r"^(?:(?:chapter|section)\s+\d+(?:\.\d+)?|\d+(?:\.\d+)?)\s*[:.\-]?\s+[A-Za-z].{3,100}$",
+            stripped,
+            re.IGNORECASE,
+        ):
+            return stripped[:150]
+        if re.search(
+            r"\b(?:input\s+register|holding\s+register|coil|discrete\s+status|discrete\s+input|command\s+interface|data\s+type|unit\s+code)\b",
+            stripped,
+            re.IGNORECASE,
+        ) and not stripped.endswith("."):
+            return stripped[:150]
+    return None
+
+
+def _page_looks_like_register_text(page_text: str) -> bool:
+    if not page_text:
+        return False
+    lower = page_text.lower()
+    has_keywords = any(
+        k in lower
+        for k in ("register", "modbus", "float32", "uint16", "int16", "holding", "coil", "command")
+    )
+    addr_hits = len(re.findall(r"\b(?:4\d{4}|3\d{4}|1\d{4}|00\d{3}|0x[0-9a-f]{3,4})\b", lower))
+    return has_keywords and addr_hits >= 2

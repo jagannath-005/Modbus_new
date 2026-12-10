@@ -1,0 +1,880 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Modbus Register Ingestion</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+      line-height: 1.4;
+    }
+    .container { max-width: 1400px; margin: 0 auto; display: grid; gap: 18px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+    }
+    h1, h2 { margin: 0 0 10px; font-weight: 600; }
+    h1 { font-size: 1.35rem; }
+    h2 { font-size: 1.05rem; color: var(--accent); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px; }
+    input, select, button {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    button {
+      background: var(--accent);
+      color: #082f49;
+      font-weight: 600;
+      border: none;
+      cursor: pointer;
+      width: auto;
+      padding: 8px 16px;
+    }
+    button.secondary { background: #334155; color: var(--text); }
+    button.success { background: var(--ok); color: #052e16; }
+    button.danger { background: #ef4444; color: #fff; }
+    button.tab-active { background: var(--accent); color: #082f49; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    th, td {
+      border-bottom: 1px solid var(--border);
+      padding: 6px 7px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--card); z-index: 1; }
+    .table-wrap { max-height: 440px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; margin-top: 10px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      background: #334155;
+      white-space: nowrap;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.2); color: #86efac; }
+    .badge.skip { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    .fields-box {
+      margin-top: 10px;
+      padding: 12px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: grid;
+      gap: 10px;
+    }
+    .field-group-card {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: rgba(30, 41, 59, 0.6);
+    }
+    .field-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
+    .row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+    .status { font-size: 0.86rem; color: var(--muted); }
+    input[type="checkbox"] { width: auto; }
+    .filter-bar { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
+    .filter-bar input, .filter-bar select { width: auto; min-width: 150px; }
+    pre.notes { margin: 0; font-family: inherit; white-space: pre-wrap; max-width: 280px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>Modbus Register &amp; Instruction Extractor &rarr; PostgreSQL</h1>
+      <p class="status">Browse Excel, CSV, or PDF files (single-product or multi-model), auto-detect document fields, preview registers/coils/commands, and persist or manage records in PostgreSQL. <a href="/docs" style="color: var(--accent);">API Docs</a></p>
+      <form id="uploadForm">
+        <div class="grid">
+          <div>
+            <label for="vendor">Vendor</label>
+            <input id="vendor" name="vendor" required placeholder="e.g. Schneider Electric" />
+          </div>
+          <div>
+            <label for="range_name">Product Range</label>
+            <input id="range_name" name="range_name" required placeholder="e.g. PM5xxx" />
+          </div>
+          <div>
+            <label for="models">Product Model(s) (optional for Excel matrix)</label>
+            <input id="models" name="models" placeholder="e.g. PM5650, PM5560" />
+          </div>
+          <div>
+            <label for="files">Excel / CSV / PDF File(s)</label>
+            <input id="files" name="files" type="file" multiple accept=".xlsx,.xlsm,.xls,.csv,.pdf" required />
+          </div>
+        </div>
+        <div class="row-actions">
+          <button type="submit" id="previewBtn">Upload &amp; Auto-Triage</button>
+          <span id="uploadStatus" class="status"></span>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" id="previewCard" style="display: none;">
+      <h2>2. Pending Preview (Incomplete / Missing Important Fields)</h2>
+      <div id="previewMeta" class="status"></div>
+      <div id="analysisSummary" class="fields-box" style="display: none;"></div>
+      <div class="row-actions">
+        <button type="button" id="tabRegs" class="tab-active" onclick="switchPreviewTab('regs')">Pending Registers</button>
+        <button type="button" id="tabCmds" class="secondary" onclick="switchPreviewTab('cmds')">Pending Commands</button>
+        <button type="button" id="tabRefs" class="secondary" onclick="switchPreviewTab('refs')">Reference Tables</button>
+        <span style="flex:1"></span>
+        <button type="button" class="secondary" onclick="toggleFiltered(true)">Select All Filtered</button>
+        <button type="button" class="secondary" onclick="toggleFiltered(false)">Deselect All Filtered</button>
+        <button type="button" class="success" id="commitBtn" onclick="commitPreview()">Save Review Decisions</button>
+      </div>
+      <div id="commitStatus" class="status" style="margin-top:6px;"></div>
+
+      <div id="regsPanel">
+        <div class="filter-bar">
+          <select id="filterModel" onchange="resetPageAndRender()"><option value="">All Models</option></select>
+          <select id="filterType" onchange="resetPageAndRender()">
+            <option value="">All Types</option>
+            <option value="holding">Holding</option>
+            <option value="coil">Coil</option>
+            <option value="input">Input</option>
+            <option value="discrete_input">Discrete Input</option>
+          </select>
+          <input id="filterSearch" placeholder="Search register, name, fields, notes..." oninput="resetPageAndRender()" />
+          <span id="pageInfo" class="status"></span>
+          <button type="button" class="secondary" onclick="changePage(-1)">Prev</button>
+          <button type="button" class="secondary" onclick="changePage(1)">Next</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead id="previewHead"></thead>
+            <tbody id="previewBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="cmdsPanel" style="display:none;">
+        <div class="filter-bar">
+          <select id="cmdFilterModel" onchange="renderCommandsPreview()"><option value="">All Models</option></select>
+          <input id="cmdFilterSearch" placeholder="Search command name, tag, subsystem..." oninput="renderCommandsPreview()" />
+          <span id="cmdInfo" class="status"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead id="cmdPreviewHead"></thead>
+            <tbody id="cmdPreviewBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="refsPanel" style="display:none; margin-top:10px;">
+        <div id="refsContent" class="status"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row-actions" style="justify-content: space-between; margin-top: 0;">
+        <h2>3. Stored Products, Registers &amp; Commands</h2>
+        <div class="row-actions" style="margin-top: 0;">
+          <button type="button" class="secondary" onclick="loadProducts()">Refresh</button>
+          <button type="button" class="danger" onclick="clearAllDbRecords()">Delete All DB Records</button>
+        </div>
+      </div>
+      <div id="dbActionStatus" class="status" style="margin-top: 4px;"></div>
+      <div class="table-wrap" style="max-height: 220px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Vendor</th>
+              <th>Range</th>
+              <th>Model</th>
+              <th>Accepted Regs</th>
+              <th>Rejected Regs</th>
+              <th>Commands</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="productsBody"></tbody>
+        </table>
+      </div>
+      <div id="productDetailsWrap" style="display: none; margin-top: 14px;">
+        <h2 id="selectedProductTitle">Details</h2>
+        <div id="savedFieldsSummary" class="fields-box" style="display: none; margin-bottom: 10px;"></div>
+        <div class="filter-bar">
+          <select id="savedFilterType" onchange="renderSavedSubtables()">
+            <option value="">All Types</option>
+            <option value="holding">Holding</option>
+            <option value="coil">Coil</option>
+            <option value="input">Input</option>
+            <option value="discrete_input">Discrete Input</option>
+          </select>
+          <input id="savedFilterSearch" placeholder="Search saved registers &amp; fields..." oninput="renderSavedSubtables()" />
+          <span id="savedRegInfo" class="status"></span>
+        </div>
+
+        <h2 style="color: var(--ok); margin-top: 12px;">Accepted Registers Table (<code>accepted_registers</code>) <span id="accRegCount" class="badge ok">0</span></h2>
+        <div class="table-wrap" style="max-height: 260px;">
+          <table>
+            <thead id="acceptedRegHead"></thead>
+            <tbody id="acceptedRegBody"></tbody>
+          </table>
+        </div>
+
+        <h2 style="color: var(--warn); margin-top: 14px;">Rejected Registers Table (<code>rejected_registers</code>) <span id="rejRegCount" class="badge skip">0</span></h2>
+        <div class="table-wrap" style="max-height: 220px;">
+          <table>
+            <thead id="rejectedRegHead"></thead>
+            <tbody id="rejectedRegBody"></tbody>
+          </table>
+        </div>
+
+        <div id="savedCmdsWrap" style="margin-top: 14px; display:none;">
+          <h2>Saved Command Instructions <span id="savedCmdCount" class="badge">0</span></h2>
+          <div class="table-wrap" style="max-height: 240px;">
+            <table>
+              <thead id="savedCmdHead"></thead>
+              <tbody id="savedCmdBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentJob = null;
+    let regState = new Map();
+    let cmdState = new Map();
+    let currentPage = 0;
+    const PAGE_SIZE = 200;
+
+    async function parseApiResponse(res, fallbackMsg) {
+      const rawText = await res.text();
+      let data = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = { detail: rawText || res.statusText || fallbackMsg };
+      }
+      if (!res.ok) {
+        const base = data.detail || fallbackMsg;
+        if (res.status >= 500) {
+          throw new Error(`${base} (HTTP ${res.status} — ensure PostgreSQL container is running: docker compose up -d)`);
+        }
+        throw new Error(base);
+      }
+      return data;
+    }
+
+    document.getElementById("uploadForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const statusEl = document.getElementById("uploadStatus");
+      const btn = document.getElementById("previewBtn");
+      statusEl.textContent = "Uploading and parsing...";
+      btn.disabled = true;
+
+      try {
+        const formData = new FormData();
+        formData.append("vendor", document.getElementById("vendor").value.trim());
+        formData.append("range_name", document.getElementById("range_name").value.trim());
+        formData.append("models", document.getElementById("models").value.trim());
+        for (const f of document.getElementById("files").files) {
+          formData.append("files", f);
+        }
+
+        const res = await fetch("/api/ingest/preview", { method: "POST", body: formData });
+        const data = await parseApiResponse(res, "Preview failed");
+
+        currentJob = data;
+        regState = new Map(data.candidates.map(c => [c.candidate_id, c.is_selected]));
+        cmdState = new Map((data.commands || []).map(c => [c.candidate_id, c.is_selected]));
+        initPreviewFilters(data);
+        renderPreviewMeta(data);
+        currentPage = 0;
+        renderRegistersPreview();
+        renderCommandsPreview();
+        renderRefsPreview(data.reference_tables || {});
+        document.getElementById("previewCard").style.display = "block";
+        const hasPending = (data.pending_preview_registers || 0) > 0 || (data.pending_preview_commands || 0) > 0;
+        document.getElementById("commitBtn").style.display = hasPending ? "inline-block" : "none";
+        document.getElementById("commitStatus").textContent = hasPending
+          ? "Review incomplete rows below: checked items go to Accepted, unchecked go to Rejected."
+          : "All valid records passed important-field analysis and were saved directly to DB — no manual review needed!";
+        statusEl.textContent =
+          `Auto-Accepted: ${data.auto_accepted_registers} regs, ${data.auto_accepted_commands} cmds | ` +
+          `Auto-Rejected: ${data.auto_rejected_registers} regs | ` +
+          `Pending Preview: ${data.pending_preview_registers} regs, ${data.pending_preview_commands} cmds.`;
+        await loadProducts();
+      } catch (err) {
+        statusEl.textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    function initPreviewFilters(data) {
+      const models = [...new Set(data.candidates.map(c => c.product_model).concat((data.commands || []).map(c => c.product_model)))].sort();
+      const sel1 = document.getElementById("filterModel");
+      const sel2 = document.getElementById("cmdFilterModel");
+      sel1.innerHTML = '<option value="">All Models</option>' + models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
+      sel2.innerHTML = '<option value="">All Models</option>' + models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
+    }
+
+    const FIELD_DISPLAY_NAMES = {
+      address: "Register",
+      address_end: "End Reg",
+      name: "Name",
+      data_type: "Data Type",
+      access_mode: "Access",
+      size_words: "Words",
+      range: "Range",
+      unit: "Unit",
+      scale_factor: "Scale",
+      description: "Description",
+      default_value: "Default",
+      function_code: "Function Code",
+      reference_register: "Ref Register",
+      bit_position: "Bit",
+      enum_or_bitmask: "Bitmask / Enum",
+      command_number: "Cmd #",
+      command_tag: "Tag",
+      command_name: "Command Name",
+      subsystem: "Subsystem",
+      parameters: "Parameters",
+      user_notes: "Notes / Result"
+    };
+
+    function formatFieldLabel(key) {
+      if (!key) return "";
+      if (key.startsWith("extra:")) return `${key.slice(6)} (custom)`;
+      return FIELD_DISPLAY_NAMES[key] || key;
+    }
+
+    function renderPreviewMeta(data) {
+      document.getElementById("previewMeta").textContent =
+        `Job ${data.job_id} | Vendor: ${data.vendor_name} | Range: ${data.range_name} | ` +
+        `Direct Saved Accepted: ${data.auto_accepted_registers} | Direct Rejected: ${data.auto_rejected_registers} | ` +
+        `Pending Preview: ${data.pending_preview_registers} regs, ${data.pending_preview_commands} cmds`;
+      const analysis = data.important_fields_analysis || [];
+      const box = document.getElementById("analysisSummary");
+      if (!analysis.length) {
+        box.style.display = "none";
+        box.innerHTML = "";
+        return;
+      }
+      box.style.display = "grid";
+      box.innerHTML = `<div style="font-size:0.86rem;"><strong>Fields Detected &amp; Selected Dynamically</strong> <span class="status">(Green = Selected Important Fields required for direct auto-save to Accepted; Gray = Other detected fields in document)</span></div>` +
+        analysis.map(a => {
+          const imp = a.important_fields || [];
+          const impSet = new Set(imp);
+          const cov = a.field_coverage || {};
+          const otherFields = Object.keys(cov).filter(k => !impSet.has(k));
+          const fmtChip = (f, cls) => {
+            const pct = cov[f] !== undefined ? ` (${Math.round(cov[f] * 100)}%)` : "";
+            return `<span class="badge ${cls}">${escapeHtml(formatFieldLabel(f))}${pct}</span>`;
+          };
+          return `
+            <div class="field-group-card">
+              <div class="row-actions" style="margin-top:0; justify-content:space-between;">
+                <strong>${escapeHtml(a.table_group)}</strong>
+                <span class="badge">${escapeHtml(a.analysis_method || "heuristic")}</span>
+              </div>
+              <div class="field-chips">
+                <span class="status">Selected Important (${imp.length}):</span>
+                ${imp.map(f => fmtChip(f, "ok")).join("") || '<span class="status">None</span>'}
+              </div>
+              ${otherFields.length ? `
+                <div class="field-chips">
+                  <span class="status">Other Detected Fields (${otherFields.length}):</span>
+                  ${otherFields.map(f => fmtChip(f, "")).join("")}
+                </div>
+              ` : ""}
+              ${a.rationale ? `<div class="status" style="margin-top:5px; font-size:0.78rem;">${escapeHtml(a.rationale)}</div>` : ""}
+            </div>
+          `;
+        }).join("");
+    }
+
+    const REGISTER_FIELD_DEFS = [
+      { key: "address_end", label: "End Reg" },
+      { key: "name", label: "Name" },
+      { key: "function_code", label: "Function Code" },
+      { key: "data_type", label: "Data Type" },
+      { key: "size_words", label: "Words" },
+      { key: "scale_factor", label: "Scale" },
+      { key: "unit", label: "Unit" },
+      { key: "access_mode", label: "Access" },
+      { key: "range_display", label: "Range", hasValue: r => Boolean(r.range_raw || r.range_min || r.range_max), format: r => r.range_raw || [r.range_min, r.range_max].filter(Boolean).join(" - ") },
+      { key: "default_value", label: "Default" },
+      { key: "non_volatile", label: "NV", hasValue: r => r.non_volatile !== null && r.non_volatile !== undefined, format: r => (r.non_volatile ? "Y" : "N") },
+      { key: "reference_register", label: "Ref Register" },
+      { key: "bit_position", label: "Bit" },
+      { key: "description", label: "Description", multiline: true },
+      { key: "enum_or_bitmask", label: "Bitmask / Enum", hasValue: r => r.enum_or_bitmask && Object.keys(r.enum_or_bitmask).length > 0, format: r => JSON.stringify(r.enum_or_bitmask), multiline: true },
+      { key: "chapter", label: "Hierarchy / Chapter" },
+      { key: "category", label: "Category" },
+      { key: "support_marker", label: "Support" }
+    ];
+
+    const COMMAND_FIELD_DEFS = [
+      { key: "command_number", label: "Cmd #" },
+      { key: "command_tag", label: "Tag" },
+      { key: "command_name", label: "Command Name" },
+      { key: "subsystem", label: "Subsystem" },
+      { key: "parameters", label: "Parameters", hasValue: c => (c.parameters || []).length > 0, format: c => (c.parameters || []).join("\n"), multiline: true },
+      { key: "unprotected_allowed", label: "Unprotected", hasValue: c => c.unprotected_allowed !== null && c.unprotected_allowed !== undefined, format: c => (c.unprotected_allowed ? "Y" : "N") },
+      { key: "user_notes", label: "Notes / Result", multiline: true }
+    ];
+
+    function discoverDynamicColumns(rows, defs, leadingCols, trailingCols) {
+      if (!rows.length) {
+        return [...leadingCols, ...defs.slice(0, 4).map(d => ({ ...d, kind: "std" })), ...trailingCols];
+      }
+      const cols = [...leadingCols];
+      for (const def of defs) {
+        const present = rows.some(row => def.hasValue ? def.hasValue(row) : (row[def.key] !== null && row[def.key] !== undefined && row[def.key] !== ""));
+        if (present) cols.push({ ...def, kind: "std" });
+      }
+      const extraKeys = [];
+      const seenExtra = new Set();
+      for (const row of rows) {
+        const extras = row.extra_fields || {};
+        for (const k of Object.keys(extras)) {
+          if (extras[k] !== null && extras[k] !== undefined && extras[k] !== "" && !seenExtra.has(k)) {
+            seenExtra.add(k);
+            extraKeys.push(k);
+          }
+        }
+      }
+      for (const k of extraKeys) {
+        cols.push({ key: k, label: k, kind: "extra", multiline: true });
+      }
+      cols.push(...trailingCols);
+      return cols;
+    }
+
+    function formatCellHtml(col, row) {
+      if (col.render) return col.render(row);
+      let raw = col.kind === "extra" ? (row.extra_fields || {})[col.key] : (col.format ? col.format(row) : row[col.key]);
+      if (raw === null || raw === undefined) raw = "";
+      const text = typeof raw === "object" ? JSON.stringify(raw) : String(raw);
+      return col.multiline ? `<pre class="notes">${escapeHtml(text)}</pre>` : escapeHtml(text);
+    }
+
+    function renderDynamicTable(headId, bodyId, rows, cols) {
+      document.getElementById(headId).innerHTML = `<tr>${cols.map(c => `<th>${escapeHtml(c.label)}</th>`).join("")}</tr>`;
+      document.getElementById(bodyId).innerHTML = rows.map(r =>
+        `<tr>${cols.map(c => `<td>${formatCellHtml(c, r)}</td>`).join("")}</tr>`
+      ).join("");
+    }
+
+    function rowSearchHaystack(row) {
+      const extras = Object.entries(row.extra_fields || {}).map(([k, v]) => `${k} ${v}`).join(" ");
+      return `${row.address ?? ""} ${row.name || ""} ${row.data_type || ""} ${row.unit || ""} ${row.scale_factor || ""} ${row.function_code || ""} ${row.chapter || ""} ${row.description || ""} ${extras}`.toLowerCase();
+    }
+
+    function getFilteredCandidates() {
+      if (!currentJob) return [];
+      const model = document.getElementById("filterModel").value;
+      const rtype = document.getElementById("filterType").value;
+      const q = document.getElementById("filterSearch").value.trim().toLowerCase();
+      return currentJob.candidates.filter(c => {
+        if (model && c.product_model !== model) return false;
+        if (rtype && c.register_type !== rtype) return false;
+        if (q && !rowSearchHaystack(c).includes(q)) return false;
+        return true;
+      });
+    }
+
+    function resetPageAndRender() {
+      currentPage = 0;
+      renderRegistersPreview();
+    }
+
+    function changePage(delta) {
+      const total = getFilteredCandidates().length;
+      const maxPage = Math.max(0, Math.ceil(total / PAGE_SIZE) - 1);
+      currentPage = Math.min(maxPage, Math.max(0, currentPage + delta));
+      renderRegistersPreview();
+    }
+
+    function renderRegistersPreview() {
+      const filtered = getFilteredCandidates();
+      const start = currentPage * PAGE_SIZE;
+      const slice = filtered.slice(start, start + PAGE_SIZE);
+      const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+      document.getElementById("pageInfo").textContent = `Showing ${slice.length} of ${filtered.length} (Page ${currentPage + 1}/${totalPages})`;
+
+      const cols = discoverDynamicColumns(
+        filtered,
+        REGISTER_FIELD_DEFS,
+        [
+          { label: "Keep", render: c => `<input type="checkbox" ${regState.get(c.candidate_id) ? "checked" : ""} onchange="regState.set('${c.candidate_id}', this.checked)" />` },
+          { key: "product_model", label: "Model" },
+          { key: "register_type", label: "Type" },
+          { key: "address", label: "Register" }
+        ],
+        [
+          { label: "Missing Important", render: c => (c.missing_important_fields || []).length ? c.missing_important_fields.map(f => `<span class="badge skip">${escapeHtml(formatFieldLabel(f))}</span>`).join(" ") : '<span class="status">—</span>' },
+          { label: "Service Reason", render: c => `<span class="badge ${c.is_selected ? "ok" : "skip"}">${escapeHtml(c.selection_reason)}</span>` }
+        ]
+      );
+      renderDynamicTable("previewHead", "previewBody", slice, cols);
+    }
+
+    function renderCommandsPreview() {
+      if (!currentJob) return;
+      const model = document.getElementById("cmdFilterModel").value;
+      const q = document.getElementById("cmdFilterSearch").value.trim().toLowerCase();
+      const cmds = (currentJob.commands || []).filter(c => {
+        if (model && c.product_model !== model) return false;
+        if (q) {
+          const extras = Object.values(c.extra_fields || {}).join(" ");
+          const hay = `${c.command_number} ${c.command_tag || ""} ${c.command_name} ${c.subsystem || ""} ${c.user_notes || ""} ${extras}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      document.getElementById("cmdInfo").textContent = `Showing ${Math.min(cmds.length, 300)} of ${cmds.length} commands`;
+      const cols = discoverDynamicColumns(
+        cmds,
+        COMMAND_FIELD_DEFS,
+        [
+          { label: "Keep", render: c => `<input type="checkbox" ${cmdState.get(c.candidate_id) ? "checked" : ""} onchange="cmdState.set('${c.candidate_id}', this.checked)" />` },
+          { key: "product_model", label: "Model" }
+        ],
+        [
+          { label: "Missing Important", render: c => (c.missing_important_fields || []).length ? c.missing_important_fields.map(f => `<span class="badge skip">${escapeHtml(formatFieldLabel(f))}</span>`).join(" ") : '<span class="status">—</span>' }
+        ]
+      );
+      renderDynamicTable("cmdPreviewHead", "cmdPreviewBody", cmds.slice(0, 300), cols);
+    }
+
+    function renderRefsPreview(refs) {
+      const keys = Object.keys(refs);
+      if (!keys.length) {
+        document.getElementById("refsContent").textContent = "No auxiliary reference tables detected in uploaded file(s).";
+        return;
+      }
+      document.getElementById("refsContent").innerHTML = keys.map(k => {
+        const entries = refs[k] || [];
+        const colKeys = [];
+        const seen = new Set();
+        for (const entry of entries) {
+          for (const colKey of Object.keys(entry)) {
+            if (entry[colKey] !== null && entry[colKey] !== undefined && entry[colKey] !== "" && !seen.has(colKey)) {
+              seen.add(colKey);
+              colKeys.push(colKey);
+            }
+          }
+        }
+        if (!colKeys.length) {
+          return `<p><strong>${escapeHtml(k)}</strong>: ${entries.length} entries extracted.</p>`;
+        }
+        const thead = `<tr>${colKeys.map(h => `<th>${escapeHtml(h)}</th>`).join("")}</tr>`;
+        const tbody = entries.slice(0, 100).map(row =>
+          `<tr>${colKeys.map(h => `<td>${escapeHtml(row[h] ?? "")}</td>`).join("")}</tr>`
+        ).join("");
+        return `
+          <div style="margin-bottom:14px;">
+            <p><strong>${escapeHtml(k)}</strong> (${entries.length} entries)</p>
+            <div class="table-wrap" style="max-height:220px;"><table><thead>${thead}</thead><tbody>${tbody}</tbody></table></div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function switchPreviewTab(tab) {
+      document.getElementById("regsPanel").style.display = tab === "regs" ? "block" : "none";
+      document.getElementById("cmdsPanel").style.display = tab === "cmds" ? "block" : "none";
+      document.getElementById("refsPanel").style.display = tab === "refs" ? "block" : "none";
+      document.getElementById("tabRegs").className = tab === "regs" ? "tab-active" : "secondary";
+      document.getElementById("tabCmds").className = tab === "cmds" ? "tab-active" : "secondary";
+      document.getElementById("tabRefs").className = tab === "refs" ? "tab-active" : "secondary";
+    }
+
+    function toggleFiltered(checked) {
+      for (const c of getFilteredCandidates()) {
+        regState.set(c.candidate_id, checked);
+      }
+      renderRegistersPreview();
+    }
+
+    async function commitPreview() {
+      if (!currentJob) return;
+      const statusEl = document.getElementById("commitStatus");
+      const btn = document.getElementById("commitBtn");
+      statusEl.textContent = "Saving to PostgreSQL...";
+      btn.disabled = true;
+
+      try {
+        const decisions = Array.from(regState.entries()).map(([candidate_id, is_selected]) => ({
+          candidate_id, is_selected
+        }));
+        const command_decisions = Array.from(cmdState.entries()).map(([candidate_id, is_selected]) => ({
+          candidate_id, is_selected
+        }));
+
+        const res = await fetch(`/api/ingest/commit/${currentJob.job_id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decisions, command_decisions, commit_only_selected: true }),
+        });
+        const data = await parseApiResponse(res, "Commit failed");
+
+        statusEl.textContent =
+          `Saved ${data.relations_saved} preview register/coil decision(s) and ${data.command_relations_saved} command decision(s) into Accepted / Rejected subtables.`;
+        btn.style.display = "none";
+        await loadProducts();
+        if (activeProductId) {
+          await loadProductDetails(activeProductId, activeProductName || "");
+        }
+      } catch (err) {
+        statusEl.textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    let activeProductId = null;
+    let activeProductName = null;
+    let activeAcceptedRegisters = [];
+    let activeRejectedRegisters = [];
+    let activeSavedCommands = [];
+
+    async function loadProducts() {
+      const tbody = document.getElementById("productsBody");
+      const res = await fetch("/api/products");
+      if (!res.ok) return;
+      const items = await res.json();
+      tbody.innerHTML = items.map(p => `
+        <tr>
+          <td>${escapeHtml(p.vendor_name)}</td>
+          <td>${escapeHtml(p.range_name)}</td>
+          <td>${escapeHtml(p.model_name)}</td>
+          <td><span class="badge ok">${p.accepted_register_count ?? p.register_count}</span></td>
+          <td><span class="badge skip">${p.rejected_register_count ?? 0}</span></td>
+          <td>${p.command_count || 0}</td>
+          <td style="white-space:nowrap;">
+            <button type="button" class="secondary" onclick="loadProductDetails(${p.product_id}, '${escapeHtml(p.model_name)}')">View</button>
+            <button type="button" class="danger" onclick="deleteProduct(${p.product_id}, '${escapeHtml(p.model_name)}')">Delete</button>
+          </td>
+        </tr>
+      `).join("");
+    }
+
+    async function loadProductDetails(productId, modelName) {
+      activeProductId = productId;
+      activeProductName = modelName;
+      const [accRes, rejRes, cmdRes] = await Promise.all([
+        fetch(`/api/products/${productId}/accepted-registers`),
+        fetch(`/api/products/${productId}/rejected-registers`),
+        fetch(`/api/products/${productId}/commands`),
+      ]);
+      if (!accRes.ok || !rejRes.ok) return;
+      activeAcceptedRegisters = await accRes.json();
+      activeRejectedRegisters = await rejRes.json();
+      activeSavedCommands = cmdRes.ok ? await cmdRes.json() : [];
+
+      document.getElementById("productDetailsWrap").style.display = "block";
+      document.getElementById("selectedProductTitle").textContent =
+        `Saved Tables for ${modelName}`;
+      document.getElementById("savedFilterType").value = "";
+      document.getElementById("savedFilterSearch").value = "";
+      renderSavedSubtables();
+    }
+
+    function renderSavedSubtables() {
+      const rtype = document.getElementById("savedFilterType").value;
+      const q = document.getElementById("savedFilterSearch").value.trim().toLowerCase();
+      const applyFilter = rows => rows.filter(r => {
+        if (rtype && r.register_type !== rtype) return false;
+        if (q && !rowSearchHaystack(r).includes(q)) return false;
+        return true;
+      });
+      const acceptedRegs = applyFilter(activeAcceptedRegisters);
+      const rejectedRegs = applyFilter(activeRejectedRegisters);
+
+      document.getElementById("savedRegInfo").textContent =
+        `Showing ${acceptedRegs.length} accepted, ${rejectedRegs.length} rejected`;
+      document.getElementById("accRegCount").textContent = acceptedRegs.length;
+      document.getElementById("rejRegCount").textContent = rejectedRegs.length;
+
+      const renderRegSubtable = (headId, bodyId, rows, targetStatus, actionLabel) => {
+        const cols = discoverDynamicColumns(
+          rows,
+          REGISTER_FIELD_DEFS,
+          [
+            { key: "register_type", label: "Type" },
+            { key: "address", label: "Register" }
+          ],
+          [
+            { label: "Reason", render: r => `<span class="badge ${targetStatus === "rejected" ? "ok" : "skip"}">${escapeHtml(r.selection_reason || "")}</span>` },
+            {
+              label: "Action",
+              render: r =>
+                `<button type="button" class="secondary" onclick="moveRegisterStatus(${activeProductId}, ${r.id}, '${targetStatus}')">${actionLabel}</button> ` +
+                `<button type="button" class="danger" onclick="deleteSavedRegister(${activeProductId}, ${r.id})">Delete</button>`
+            }
+          ]
+        );
+        renderDynamicTable(headId, bodyId, rows, cols);
+        return cols;
+      };
+
+      const accCols = renderRegSubtable("acceptedRegHead", "acceptedRegBody", acceptedRegs, "rejected", "Move to Rejected");
+      const rejCols = renderRegSubtable("rejectedRegHead", "rejectedRegBody", rejectedRegs, "accepted", "Move to Accepted");
+      const cmdCols = renderSavedCommandsTable();
+      renderSavedFieldsSummary(accCols, rejCols, cmdCols);
+    }
+
+    function renderSavedFieldsSummary(accCols, rejCols, cmdCols) {
+      const box = document.getElementById("savedFieldsSummary");
+      const dataCols = cols => (cols || []).filter(c => c.key).map(c => c.label);
+      const accLabels = activeAcceptedRegisters.length ? dataCols(accCols) : [];
+      const rejLabels = activeRejectedRegisters.length ? dataCols(rejCols) : [];
+      const cmdLabels = activeSavedCommands.length ? dataCols(cmdCols) : [];
+      if (!accLabels.length && !rejLabels.length && !cmdLabels.length) {
+        box.style.display = "none";
+        box.innerHTML = "";
+        return;
+      }
+      box.style.display = "grid";
+      const renderChips = (title, labels, badgeCls) => labels.length ? `
+        <div class="field-chips" style="margin-top:2px;">
+          <span class="status"><strong>${title} (${labels.length}):</strong></span>
+          ${labels.map(lbl => `<span class="badge ${badgeCls}">${escapeHtml(lbl)}</span>`).join("")}
+        </div>
+      ` : "";
+      box.innerHTML =
+        renderChips("Fields in accepted_registers", accLabels, "ok") +
+        renderChips("Fields in rejected_registers", rejLabels, "skip") +
+        renderChips("Fields in product_commands", cmdLabels, "");
+    }
+
+    function renderSavedCommandsTable() {
+      const cmdWrap = document.getElementById("savedCmdsWrap");
+      if (!activeSavedCommands.length) {
+        cmdWrap.style.display = "none";
+        return [];
+      }
+      cmdWrap.style.display = "block";
+      document.getElementById("savedCmdCount").textContent = activeSavedCommands.length;
+      const cols = discoverDynamicColumns(
+        activeSavedCommands,
+        COMMAND_FIELD_DEFS,
+        [],
+        [
+          {
+            label: "Action",
+            render: c => `<button type="button" class="danger" onclick="deleteSavedCommand(${activeProductId}, ${c.id})">Delete</button>`
+          }
+        ]
+      );
+      renderDynamicTable("savedCmdHead", "savedCmdBody", activeSavedCommands, cols);
+      return cols;
+    }
+
+    async function moveRegisterStatus(productId, registerId, reviewStatus) {
+      const res = await fetch(`/api/products/${productId}/registers/${registerId}/status`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ review_status: reviewStatus }),
+      });
+      if (!res.ok) return;
+      document.getElementById("dbActionStatus").textContent =
+        `Moved register ID ${registerId} to ${reviewStatus}_registers table.`;
+      await loadProducts();
+      await loadProductDetails(productId, activeProductName || "");
+    }
+
+    async function deleteProduct(productId, modelName) {
+      if (!confirm(`Delete model '${modelName}' and all its saved links from PostgreSQL?`)) return;
+      const statusEl = document.getElementById("dbActionStatus");
+      statusEl.textContent = `Deleting ${modelName}...`;
+      const res = await fetch(`/api/products/${productId}`, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `Delete failed: ${data.detail || "unknown error"}`;
+        return;
+      }
+      if (activeProductId === productId) {
+        activeProductId = null;
+        document.getElementById("productDetailsWrap").style.display = "none";
+      }
+      statusEl.textContent = `Deleted ${modelName} (${data.register_links_deleted} register links, ${data.command_links_deleted} command links).`;
+      await loadProducts();
+    }
+
+    async function deleteSavedRegister(productId, registerId) {
+      if (!confirm("Delete this register record from the selected product?")) return;
+      const statusEl = document.getElementById("dbActionStatus");
+      const res = await fetch(`/api/products/${productId}/registers/${registerId}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json();
+        statusEl.textContent = `Delete failed: ${data.detail || "unknown error"}`;
+        return;
+      }
+      statusEl.textContent = `Deleted register ID ${registerId} from ${activeProductName || "product"}.`;
+      await loadProducts();
+      await loadProductDetails(productId, activeProductName || "");
+    }
+
+    async function deleteSavedCommand(productId, commandId) {
+      if (!confirm("Delete this command instruction from the selected product?")) return;
+      const statusEl = document.getElementById("dbActionStatus");
+      const res = await fetch(`/api/products/${productId}/commands/${commandId}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json();
+        statusEl.textContent = `Delete failed: ${data.detail || "unknown error"}`;
+        return;
+      }
+      statusEl.textContent = `Deleted command ID ${commandId} from ${activeProductName || "product"}.`;
+      await loadProducts();
+      await loadProductDetails(productId, activeProductName || "");
+    }
+
+    async function clearAllDbRecords() {
+      if (!confirm("Delete ALL vendors, products, registers, commands, and jobs from PostgreSQL?")) return;
+      const statusEl = document.getElementById("dbActionStatus");
+      statusEl.textContent = "Clearing database...";
+      const res = await fetch("/api/records", { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `Clear failed: ${data.detail || "unknown error"}`;
+        return;
+      }
+      activeProductId = null;
+      document.getElementById("productDetailsWrap").style.display = "none";
+      statusEl.textContent = `Cleared DB: ${data.deleted.products} product(s), ${data.deleted.registers} register(s), ${data.deleted.modbus_commands} command(s).`;
+      await loadProducts();
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[s]));
+    }
+
+    loadProducts();
+  </script>
+</body>
+</html>

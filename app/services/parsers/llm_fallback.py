@@ -1,0 +1,396 @@
+import json
+import re
+from typing import Any
+
+import httpx
+
+from app.config import get_settings
+from app.services.parsers.base import (
+    ExtractedRegisterCandidate,
+    clean_multiline_str,
+    clean_str,
+    infer_size_words,
+    normalize_access_mode,
+    normalize_data_type,
+    parse_address_value,
+    parse_range_bounds,
+    resolve_register_type,
+)
+from app.services.parsers.tabular import (
+    detect_product_columns,
+    parse_coil_row,
+    parse_register_row,
+    select_product_columns,
+)
+
+_REGISTER_TOKEN_RE = re.compile(r"(?:0x[0-9a-fA-F]+|\b\d{1,5}\b)")
+_EXCEL_CHUNK_SIZE = 40
+_EXCEL_MAX_FALLBACK_ROWS = 200
+_EXCEL_HEADER_PREVIEW_ROWS = 15
+
+_ALLOWED_REGISTER_FIELDS = {
+    "address",
+    "address_end",
+    "register_type",
+    "function_code",
+    "name",
+    "description",
+    "user_notes",
+    "data_type",
+    "size_words",
+    "access_mode",
+    "unit",
+    "scale_factor",
+    "range_raw",
+    "range_min",
+    "range_max",
+    "default_value",
+    "non_volatile",
+    "chapter",
+    "sub_cat_1",
+    "sub_cat_2",
+}
+_ALLOWED_COIL_FIELDS = _ALLOWED_REGISTER_FIELDS | {"coil_address", "reference_register", "bit_position", "publish"}
+
+
+def _post_llm_json(system_prompt: str, user_content: str, timeout: float = 30.0) -> dict[str, Any]:
+    """Call configured OpenAI-compatible chat/completions endpoint and parse JSON response."""
+    settings = get_settings()
+    resp = httpx.post(
+        f"{settings.llm_api_base.rstrip('/')}/chat/completions",
+        headers={"Authorization": f"Bearer {settings.llm_api_key}"},
+        json={
+            "model": settings.llm_model,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0,
+        },
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    content = resp.json()["choices"][0]["message"]["content"]
+    return json.loads(content)
+
+
+def _build_llm_register_candidate(
+    item: dict[str, Any],
+    source_file: str,
+    source_location: str,
+    product_model: str,
+    section_label: str = "",
+    extraction_method: str = "llm_fallback",
+    confidence: float = 0.75,
+) -> ExtractedRegisterCandidate | None:
+    """Convert one LLM-extracted JSON item into an ExtractedRegisterCandidate."""
+    addr, end_addr, inferred_type = parse_address_value(item.get("address"))
+    name = clean_str(item.get("name"))
+    if addr is None or not name:
+        return None
+    dt = normalize_data_type(item.get("data_type"))
+    sz = infer_size_words(dt, item.get("size_words"))
+    explicit_type = clean_str(item.get("register_type"))
+    chapter = clean_str(item.get("chapter")) or section_label or None
+    reg_type = resolve_register_type(
+        address=addr,
+        explicit_type=explicit_type,
+        inferred_from_address=inferred_type,
+        section_text=f"{chapter or ''} {name}",
+    )
+    range_min, range_max, range_raw = parse_range_bounds(item.get("range"))
+    return ExtractedRegisterCandidate(
+        product_model=product_model,
+        source_file=source_file,
+        source_location=source_location,
+        address=addr,
+        address_end=end_addr or (addr + sz - 1 if sz and sz > 1 else None),
+        register_type=reg_type,
+        function_code=clean_str(item.get("function_code")),
+        name=name[:255],
+        description=clean_multiline_str(item.get("description")),
+        data_type=dt,
+        size_words=sz,
+        scale_factor=clean_str(item.get("scale_factor")),
+        unit=clean_str(item.get("unit")),
+        access_mode=normalize_access_mode(item.get("access_mode")),
+        chapter=chapter[:255] if chapter else None,
+        default_value=clean_multiline_str(item.get("default_value")),
+        range_min=range_min,
+        range_max=range_max,
+        range_raw=range_raw,
+        extraction_method=extraction_method,
+        confidence=confidence,
+    )
+
+
+def extract_registers_via_llm(
+    page_texts: dict[int, str],
+    source_file: str,
+    product_model: str,
+) -> tuple[list[ExtractedRegisterCandidate], list[str]]:
+    """
+    Optional OpenAI-compatible LLM fallback for unstructured PDF pages.
+
+    Returns empty list immediately if LLM_FALLBACK_ENABLED is False or LLM_API_KEY is missing.
+    """
+    settings = get_settings()
+    if not settings.llm_fallback_enabled or not settings.llm_api_key or not page_texts:
+        return [], []
+
+    candidates: list[ExtractedRegisterCandidate] = []
+    warnings: list[str] = []
+
+    system_prompt = (
+        "Extract Modbus register or coil entries from the provided documentation text. "
+        "Return a JSON object with key 'registers' containing objects with keys: "
+        "address (int), name (str), description (str|null), data_type (str|null), "
+        "size_words (int|null), scale_factor (str|null), unit (str|null), "
+        "access_mode ('R'|'W'|'R/W'|null), range (str|null), default_value (str|null), "
+        "chapter (str|null), register_type ('holding'|'input'|'coil'|'discrete_input'|null)."
+    )
+
+    for page_num, text in page_texts.items():
+        try:
+            parsed = _post_llm_json(system_prompt, text[:12000], timeout=30.0)
+            for idx, item in enumerate(parsed.get("registers", []), start=1):
+                if not isinstance(item, dict):
+                    continue
+                cand = _build_llm_register_candidate(
+                    item=item,
+                    source_file=source_file,
+                    source_location=f"page:{page_num}:llm:{idx}",
+                    product_model=product_model,
+                )
+                if cand is not None:
+                    candidates.append(cand)
+        except Exception as exc:
+            warnings.append(f"LLM fallback failed on page {page_num} of '{source_file}': {exc}")
+
+    return candidates, warnings
+
+
+def _try_llm_map_tabular_header(
+    sheet_name: str,
+    rows: list[list[Any]],
+    non_empty_rows: list[tuple[int, list[Any]]],
+    requested_models: list[str],
+    fallback_models: list[str],
+    source_file: str,
+) -> tuple[list[ExtractedRegisterCandidate], list[str]]:
+    """Ask LLM once on <=15 sample rows to map non-standard Excel/CSV headers, then parse all rows in Python."""
+    preview_rows = [
+        {
+            "row_idx": row_idx,
+            "cells": {
+                str(col_idx): str(val).strip()[:80]
+                for col_idx, val in enumerate(row)
+                if clean_str(val) is not None
+            },
+        }
+        for row_idx, row in non_empty_rows[:_EXCEL_HEADER_PREVIEW_ROWS]
+    ]
+    system_prompt = (
+        "You inspect spreadsheet/CSV preview rows for Modbus registers or coils (NOT commands). "
+        "If there is a header row for a Modbus register or coil table, return JSON: "
+        "{'table_type': 'registers'|'coils'|'none', 'header_row_idx': int|null, "
+        "'field_cols': {canonical_field: column_index_int}, 'product_cols': {column_index_str: model_name}}. "
+        "Allowed canonical_field keys: address, coil_address, address_end, register_type, function_code, "
+        "name, description, user_notes, data_type, size_words, access_mode, unit, scale_factor, range_raw, "
+        "default_value, non_volatile, reference_register, bit_position, publish, chapter. "
+        "If there is no tabular header (or it is only commands/prose/notes), return {'table_type': 'none'}."
+    )
+    payload = json.dumps({"sheet_name": sheet_name, "preview_rows": preview_rows}, ensure_ascii=False)
+    parsed = _post_llm_json(system_prompt, payload, timeout=25.0)
+    table_type = str(parsed.get("table_type") or "none").lower()
+    if table_type not in ("registers", "coils"):
+        return [], []
+
+    header_row_idx = parsed.get("header_row_idx")
+    if not isinstance(header_row_idx, int) or header_row_idx < 0 or header_row_idx >= len(rows):
+        return [], []
+
+    header_row = rows[header_row_idx]
+    allowed = _ALLOWED_COIL_FIELDS if table_type == "coils" else _ALLOWED_REGISTER_FIELDS
+    raw_fields = parsed.get("field_cols") or {}
+    field_cols: dict[str, int] = {}
+    for k, v in raw_fields.items():
+        canon_k = "range_raw" if k == "range" else k
+        if canon_k not in allowed:
+            continue
+        try:
+            col_idx = int(v)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= col_idx < len(header_row):
+            field_cols.setdefault(canon_k, col_idx)
+
+    has_addr = "address" in field_cols or (table_type == "coils" and "coil_address" in field_cols)
+    has_label = "name" in field_cols or "description" in field_cols
+    if not (has_addr and has_label):
+        return [], []
+
+    llm_product_cols: dict[int, str] = {}
+    for col_s, model_s in (parsed.get("product_cols") or {}).items():
+        try:
+            col_idx = int(col_s)
+        except (TypeError, ValueError):
+            continue
+        model_clean = clean_str(model_s)
+        if 0 <= col_idx < len(header_row) and model_clean:
+            llm_product_cols[col_idx] = model_clean
+
+    mapped_indices = set(field_cols.values()) | set(llm_product_cols.keys())
+    unmapped = {
+        idx: clean_str(cell)
+        for idx, cell in enumerate(header_row)
+        if idx not in mapped_indices and clean_str(cell) is not None
+    }
+    sample_rows = rows[header_row_idx + 1 : header_row_idx + 41]
+    detected_product_cols = detect_product_columns(unmapped, sample_rows, requested_models)
+    merged_product_cols = {**llm_product_cols, **detected_product_cols}
+    active_product_cols = select_product_columns(merged_product_cols, requested_models)
+    extra_cols = {idx: hdr for idx, hdr in unmapped.items() if idx not in active_product_cols}
+
+    parsed_rows: list[ExtractedRegisterCandidate] = []
+    cur_cat: str | None = None
+    cur_sub1: str | None = None
+    cur_sub2: str | None = None
+
+    for rel_idx, row in enumerate(rows[header_row_idx + 1 :], start=header_row_idx + 2):
+        if table_type == "coils":
+            items, cur_cat, cur_sub1, cur_sub2 = parse_coil_row(
+                row=row,
+                source_file=source_file,
+                source_location=f"{sheet_name}!row:{rel_idx}",
+                section_label=sheet_name,
+                field_cols=field_cols,
+                product_cols=active_product_cols,
+                fallback_models=fallback_models,
+                cur_cat=cur_cat,
+                cur_sub1=cur_sub1,
+                cur_sub2=cur_sub2,
+                extra_cols=extra_cols,
+                extraction_method="llm_header_map",
+                confidence=0.85,
+            )
+        else:
+            items, cur_cat, cur_sub1, cur_sub2 = parse_register_row(
+                row=row,
+                source_file=source_file,
+                source_location=f"{sheet_name}!row:{rel_idx}",
+                section_label=sheet_name,
+                field_cols=field_cols,
+                product_cols=active_product_cols,
+                fallback_models=fallback_models,
+                cur_cat=cur_cat,
+                cur_sub1=cur_sub1,
+                cur_sub2=cur_sub2,
+                extra_cols=extra_cols,
+                extraction_method="llm_header_map",
+                confidence=0.85,
+            )
+        parsed_rows.extend(items)
+
+    return parsed_rows, []
+
+
+def extract_tabular_sheet_via_llm(
+    sheet_name: str,
+    rows: list[list[Any]],
+    source_file: str,
+    requested_models: list[str],
+    fallback_models: list[str],
+) -> tuple[list[ExtractedRegisterCandidate], list[str]]:
+    """
+    Hybrid Excel/CSV LLM fallback for unrecognized sheets (Registers & Coils only):
+      1. Try mapping custom column headers using <=15 rows, then parse all rows locally.
+      2. If no tabular header exists and sheet contains numeric address-like tokens,
+         extract up to 200 rows in 40-row chunks (early-stopping if chunk 1 yields 0 items).
+    """
+    settings = get_settings()
+    if not settings.llm_fallback_enabled or not settings.llm_api_key or not settings.llm_api_key.strip():
+        return [], []
+
+    non_empty_rows = [(idx, row) for idx, row in enumerate(rows) if any(clean_str(c) is not None for c in row)]
+    if not non_empty_rows:
+        return [], []
+
+    # Skip pure prose/cover/notes sheets with no numeric register-like tokens (0 LLM calls)
+    sample_text = " ".join(
+        str(c) for _, row in non_empty_rows[:_EXCEL_MAX_FALLBACK_ROWS] for c in row if clean_str(c) is not None
+    )
+    if not _REGISTER_TOKEN_RE.search(sample_text):
+        return [], []
+
+    warnings: list[str] = []
+    try:
+        mapped_cands, map_warns = _try_llm_map_tabular_header(
+            sheet_name=sheet_name,
+            rows=rows,
+            non_empty_rows=non_empty_rows,
+            requested_models=requested_models,
+            fallback_models=fallback_models,
+            source_file=source_file,
+        )
+        warnings.extend(map_warns)
+        if mapped_cands:
+            return mapped_cands, warnings
+    except Exception as exc:
+        warnings.append(f"LLM header mapping failed on '{sheet_name}' in '{source_file}': {exc}")
+
+    capped_rows = non_empty_rows[:_EXCEL_MAX_FALLBACK_ROWS]
+    if len(non_empty_rows) > _EXCEL_MAX_FALLBACK_ROWS:
+        warnings.append(
+            f"Sheet '{sheet_name}' unstructured LLM fallback capped at {_EXCEL_MAX_FALLBACK_ROWS} of {len(non_empty_rows)} non-empty rows."
+        )
+
+    chunk_prompt = (
+        "Extract Modbus register or coil entries (NOT command instructions) from these spreadsheet/CSV rows. "
+        "Return JSON with key 'registers' containing objects with keys: "
+        "address (int), name (str), description (str|null), data_type (str|null), "
+        "size_words (int|null), scale_factor (str|null), unit (str|null), "
+        "access_mode ('R'|'W'|'R/W'|null), range (str|null), default_value (str|null), "
+        "chapter (str|null), register_type ('holding'|'input'|'coil'|'discrete_input'|null). "
+        "If the rows contain no Modbus registers or coils, return {'registers': []}."
+    )
+
+    target_models = fallback_models or requested_models or [sheet_name]
+    extracted: list[ExtractedRegisterCandidate] = []
+    for chunk_start in range(0, len(capped_rows), _EXCEL_CHUNK_SIZE):
+        chunk = capped_rows[chunk_start : chunk_start + _EXCEL_CHUNK_SIZE]
+        serialized = "\n".join(
+            f"row {row_idx + 1}: " + " | ".join(str(c).strip() for c in row if clean_str(c) is not None)
+            for row_idx, row in chunk
+        )
+        try:
+            parsed = _post_llm_json(chunk_prompt, serialized[:12000], timeout=30.0)
+        except Exception as exc:
+            warnings.append(
+                f"LLM tabular fallback failed on sheet '{sheet_name}' chunk {chunk_start // _EXCEL_CHUNK_SIZE + 1} of '{source_file}': {exc}"
+            )
+            break
+
+        chunk_cands: list[ExtractedRegisterCandidate] = []
+        for idx, item in enumerate(parsed.get("registers", []), start=1):
+            if not isinstance(item, dict):
+                continue
+            for model_name in target_models:
+                cand = _build_llm_register_candidate(
+                    item=item,
+                    source_file=source_file,
+                    source_location=f"{sheet_name}!llm:{chunk_start + idx}",
+                    product_model=model_name,
+                    section_label=sheet_name,
+                    extraction_method="llm_fallback",
+                    confidence=0.75,
+                )
+                if cand is not None:
+                    chunk_cands.append(cand)
+
+        if chunk_start == 0 and not chunk_cands:
+            break
+        extracted.extend(chunk_cands)
+
+    return extracted, warnings
