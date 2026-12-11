@@ -121,7 +121,15 @@ COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
         "mnemonic",
         "variable",
     ),
-    "description": ("description", "desc", "details", "meaning"),
+    "description": (
+        "register content description",
+        "content description",
+        "register description",
+        "description",
+        "desc",
+        "details",
+        "meaning",
+    ),
     "user_notes": ("user notes", "notes", "comment", "comments", "remarks"),
     "data_type": ("data type", "datatype", "type", "format", "encoding"),
     "size_words": (
@@ -231,10 +239,15 @@ for _fname, _syns in COLUMN_SYNONYMS.items():
         _EXACT_FIELD_MAP.setdefault(_syn, _fname)
 
 _LONG_SYNONYMS: tuple[tuple[str, str], ...] = tuple(
-    (syn, fname)
-    for fname, syns in COLUMN_SYNONYMS.items()
-    for syn in syns
-    if len(syn) >= 4
+    sorted(
+        (
+            (syn, fname)
+            for fname, syns in COLUMN_SYNONYMS.items()
+            for syn in syns
+            if len(syn) >= 4
+        ),
+        key=lambda item: (-len(item[0]), item[1]),
+    )
 )
 
 
@@ -242,14 +255,15 @@ _LONG_SYNONYMS: tuple[tuple[str, str], ...] = tuple(
 def _match_norm_column_field(norm: str) -> str | None:
     if not norm or len(norm) > 120:
         return None
-    exact = _EXACT_FIELD_MAP.get(norm)
+    cleaned = re.sub(r"\s*\[\d+\]", "", norm).strip()
+    exact = _EXACT_FIELD_MAP.get(cleaned) or _EXACT_FIELD_MAP.get(norm)
     if exact is not None:
         return exact
     for syn, field_name in _LONG_SYNONYMS:
-        if norm.startswith(syn):
+        if cleaned.startswith(syn):
             return field_name
     for syn, field_name in _LONG_SYNONYMS:
-        if syn in norm:
+        if syn in cleaned:
             return field_name
     return None
 
@@ -408,13 +422,13 @@ def _normalize_data_type_str(s: str) -> str | None:
         return "UINT64"
     if any(k in text for k in ("int64", "s64")):
         return "INT64"
-    if any(k in text for k in ("uint32", "int32u", "u32", "dword", "unsigned 32", "ulong")):
+    if any(k in text for k in ("uint32", "int32u", "u32", "dword", "unsigned 32", "ulong", "unsigned long")):
         return "UINT32"
     if any(k in text for k in ("int32", "s32", "signed 32", "long")):
         return "INT32"
-    if any(k in text for k in ("uint16", "int16u", "u16", "word", "unsigned 16", "ushort")):
+    if any(k in text for k in ("uint16", "int16u", "u16", "word", "unsigned 16", "ushort", "unsigned integer", "unsigned int")):
         return "UINT16"
-    if any(k in text for k in ("int16", "s16", "signed 16", "short")):
+    if any(k in text for k in ("int16", "s16", "signed 16", "short", "signed integer", "signed int")):
         return "INT16"
     if any(k in text for k in ("utf", "ascii", "string", "char", "str")):
         return "UTF8"

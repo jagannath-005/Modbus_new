@@ -420,6 +420,13 @@ def extract_tabular_sheet_via_llm(
     return extracted, warnings
 
 
+_NON_COMMAND_TEXT_RE = re.compile(
+    r"\b(?:reserved|read[- ]?only\s+register|heartbeat\s+counter|serial\s+number|part\s+number|"
+    r"week\s+production|year\s+production|start\s+register|map\s+size|map\s+version)\b",
+    re.IGNORECASE,
+)
+
+
 def extract_commands_via_llm(
     page_texts: dict[int | str, str],
     source_file: str,
@@ -431,38 +438,54 @@ def extract_commands_via_llm(
         return [], []
 
     system_prompt = (
-        "Extract Modbus command instructions, control triggers, or remote write commands (NOT ordinary telemetry registers) "
-        "from the documentation below. Return JSON: {'commands': [{'command_number': int, 'command_tag': str|null, "
+        "Extract Modbus command instructions from the documentation below. "
+        "Include BOTH: (1) explicit Modbus Command Interface / Opcode / Semaphore table entries, AND "
+        "(2) actionable write/reset/toggle/control commands in Holding Register or Coil sections "
+        "(e.g., reset toggles written to 1, remote control actions, or dynamic/permanent mode write-command triggers). "
+        "STRICTLY EXCLUDE RESERVED entries, Read-only telemetry/measurement/identity/status registers, "
+        "and passive timing/configuration parameters (e.g., timeout, ramping interval, heartbeat counter). "
+        "Return JSON: {'commands': [{'command_number': int|null, 'command_tag': str|null, "
         "'command_name': str, 'display_name': str|null, 'subsystem': str|null, 'register_type': 'holding'|'coil'|null, "
         "'function_code': str|null, 'register_address': int|null, 'no_of_registers': int|null, 'data_type': str|null, "
-        "'parameters': [str], 'user_notes': str|null, 'description': str|null, 'unprotected_allowed': bool|null}]}. "
-        "If none exist, return {'commands': []}."
+        "'access_mode': 'W'|'R/W'|null, 'parameters': [str], 'user_notes': str|null, 'description': str|null, "
+        "'unprotected_allowed': bool|null}]}. If no real control commands exist, return {'commands': []}."
     )
 
-    def _process_cmd_page(entry: tuple[int | str, str]) -> tuple[list[ExtractedCommandCandidate], str | None]:
+    def _process_cmd_page(entry: tuple[int | str, str]) -> tuple[list[tuple[ExtractedCommandCandidate, bool]], str | None]:
         page_ref, text = entry
         if not text or not text.strip():
             return [], None
         try:
-            parsed = _post_llm_json(system_prompt, text[:12000], timeout=12.0)
+            parsed = _post_llm_json(system_prompt, text[:12000], timeout=15.0)
         except Exception as exc:
             return [], f"LLM command extraction failed on '{page_ref}' of '{source_file}': {exc}"
 
-        page_cmds: list[ExtractedCommandCandidate] = []
+        page_cmds: list[tuple[ExtractedCommandCandidate, bool]] = []
         for idx, item in enumerate(parsed.get("commands", []) or [], start=1):
             if not isinstance(item, dict):
                 continue
             cmd_name = clean_str(item.get("command_name"))
             if not cmd_name:
                 continue
+            raw_rtype = clean_str(item.get("register_type"))
+            if raw_rtype and raw_rtype.lower() in ("input", "discrete_input", "discrete"):
+                continue
+            desc = clean_multiline_str(item.get("description"))
+            notes = clean_multiline_str(item.get("user_notes"))
+            check_blob = f"{cmd_name} {desc or ''} {notes or ''}"
+            if _NON_COMMAND_TEXT_RE.search(check_blob):
+                continue
+
             raw_num = item.get("command_number")
-            cmd_num, _, _ = parse_address_value(raw_num)
-            if cmd_num is None:
-                cmd_num = idx
+            parsed_num, _, _ = parse_address_value(raw_num)
+            has_explicit_num = parsed_num is not None
+            cmd_num = parsed_num if has_explicit_num else idx
             reg_addr, _, _ = parse_address_value(item.get("register_address"))
             raw_params = item.get("parameters") or []
             params = [clean_str(p) for p in raw_params if clean_str(p)] if isinstance(raw_params, list) else []
-            page_cmds.append(
+            reg_type = raw_rtype.lower() if raw_rtype and raw_rtype.lower() in ("holding", "coil") else None
+            acc = normalize_access_mode(item.get("access_mode")) if item.get("access_mode") else None
+            page_cmds.append((
                 ExtractedCommandCandidate(
                     product_model=product_model,
                     source_file=source_file,
@@ -472,32 +495,46 @@ def extract_commands_via_llm(
                     display_name=clean_str(item.get("display_name")),
                     command_tag=clean_str(item.get("command_tag")),
                     subsystem=clean_str(item.get("subsystem")),
-                    register_type=item.get("register_type") if item.get("register_type") in ("holding", "coil") else None,
+                    register_type=reg_type,
                     function_code=clean_str(item.get("function_code")),
                     register_address=reg_addr,
                     no_of_registers=item.get("no_of_registers") if isinstance(item.get("no_of_registers"), int) else None,
                     data_type=normalize_data_type(item.get("data_type")) if item.get("data_type") else None,
-                    description=clean_multiline_str(item.get("description")),
+                    access_mode=acc,
+                    description=desc,
                     parameters=params,
-                    user_notes=clean_multiline_str(item.get("user_notes")),
+                    user_notes=notes,
                     unprotected_allowed=item.get("unprotected_allowed") if isinstance(item.get("unprotected_allowed"), bool) else None,
-                )
-            )
+                ),
+                has_explicit_num,
+            ))
         return page_cmds, None
 
-    page_entries = list(page_texts.items())[:5]
-    extracted: list[ExtractedCommandCandidate] = []
+    page_entries = list(page_texts.items())[:6]
+    collected: list[tuple[ExtractedCommandCandidate, bool]] = []
     warnings: list[str] = []
     if len(page_entries) > 1:
         with ThreadPoolExecutor(max_workers=min(4, len(page_entries))) as pool:
             for page_cmds, warn in pool.map(_process_cmd_page, page_entries):
-                extracted.extend(page_cmds)
+                collected.extend(page_cmds)
                 if warn:
                     warnings.append(warn)
     else:
         page_cmds, warn = _process_cmd_page(page_entries[0])
-        extracted.extend(page_cmds)
+        collected.extend(page_cmds)
         if warn:
             warnings.append(warn)
+
+    used_numbers = {c.command_number for c, explicit in collected if explicit}
+    next_seq = 1
+    extracted: list[ExtractedCommandCandidate] = []
+    for cand, explicit in collected:
+        if not explicit:
+            while next_seq in used_numbers:
+                next_seq += 1
+            cand.command_number = next_seq
+            used_numbers.add(next_seq)
+            next_seq += 1
+        extracted.append(cand)
 
     return extracted, warnings

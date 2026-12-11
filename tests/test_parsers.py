@@ -239,3 +239,127 @@ def test_parse_gridsense_nx_full_8page_pdf(sample_gridsense_nx_pdf_path: Path):
     assert refs["unit_codes"][0] == {"code": 0, "abbreviation": None, "description": "No units"}
     assert len(refs["references"]) == 8
     assert any(item["code"] in ("\u2014", "\u00b7", "-") for item in refs["references"])
+
+
+def test_rotated_pdf_headers_and_actionable_command_discovery(tmp_path: Path, monkeypatch):
+    """Rotated 90-deg PDF table headers parse via PyMuPDF fallback and LLM command fallback discovers real write commands while filtering telemetry/reserved registers."""
+    from types import SimpleNamespace
+    import httpx
+    import pymupdf
+    from app.config import get_settings
+    from app.services.parsers.base import match_column_field, normalize_data_type
+    from app.services.parsers.llm_fallback import extract_commands_via_llm
+    from app.services.parsers.pdf_parser import extract_pdf_command_pages_text, parse_pdf_file
+
+    assert match_column_field("Register [1] address") == "address"
+    assert match_column_field("Register content description") == "description"
+    assert normalize_data_type("Unsigned Integer") == "UINT16"
+    assert normalize_data_type("Signed Integer") == "INT16"
+    assert normalize_data_type("Unsigned Long") == "UINT32"
+
+    pdf_path = tmp_path / "rotated_trio_like.pdf"
+    doc = pymupdf.open()
+
+    def _draw_table_page(page, heading: str, rows_data: list[tuple[str, str, str, str, str]]):
+        page.insert_text((40, 25), heading, fontsize=13)
+        x_bounds = [40, 95, 145, 340, 440, 550]
+        y_top, y_hdr, row_h = 40, 200, 30
+        y_bot = y_hdr + row_h * len(rows_data)
+        for x in x_bounds:
+            page.draw_line((x, y_top), (x, y_bot))
+        page.draw_line((x_bounds[0], y_top), (x_bounds[-1], y_top))
+        page.draw_line((x_bounds[0], y_hdr), (x_bounds[-1], y_hdr))
+        headers = [
+            "Register address [1]",
+            "Number of registers",
+            "Register content description",
+            "Unit",
+            "Data type",
+        ]
+        for idx, hdr in enumerate(headers):
+            page.insert_text((x_bounds[idx] + 20, y_hdr - 8), hdr, fontsize=8, rotate=90)
+        for r_i, row_vals in enumerate(rows_data):
+            y0 = y_hdr + r_i * row_h
+            y1 = y0 + row_h
+            page.draw_line((x_bounds[0], y1), (x_bounds[-1], y1))
+            for c_i, val in enumerate(row_vals):
+                page.insert_textbox(pymupdf.Rect(x_bounds[c_i] + 3, y0 + 3, x_bounds[c_i + 1] - 3, y1 - 2), val, fontsize=8)
+
+    p1 = doc.new_page()
+    _draw_table_page(
+        p1,
+        "5.1 Holding Registers",
+        [
+            ("0190", "1", "Dynamic Mode command ramping interval (write commands)", "4s", "Unsigned Integer"),
+            ("0205", "1", "Reset PF to 1 (Toggle bit written to 1)", "Decimal", "Signed Integer"),
+        ],
+    )
+    p2 = doc.new_page()
+    _draw_table_page(
+        p2,
+        "5.2 Input Registers",
+        [
+            ("0132", "2", "Inverter - Daily Energy", "Wh", "Unsigned Long"),
+        ],
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    regs, cmds, _, _, low_conf, _ = parse_pdf_file(pdf_path, "TRIO")
+    assert cmds == []
+    assert low_conf == []
+    assert len(regs) == 3
+    by_addr = {r.address: r for r in regs}
+    assert by_addr[190].register_type == "holding"
+    assert by_addr[190].data_type == "UINT16"
+    assert by_addr[190].size_words == 1
+    assert by_addr[205].data_type == "INT16"
+    assert by_addr[132].register_type == "input"
+    assert by_addr[132].data_type == "UINT32"
+    assert by_addr[132].size_words == 2
+
+    # Holding page with actionable write/toggle command text is selected, Input Registers page is excluded
+    cmd_pages = extract_pdf_command_pages_text(pdf_path)
+    assert list(cmd_pages.keys()) == [1]
+
+    # Guardrail in extract_commands_via_llm keeps genuine write/reset commands and rejects telemetry/reserved leaks
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "true")
+    get_settings.cache_clear()
+
+    def fake_cmd_post(url, **kwargs):
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"commands": ['
+                                '{"command_number": null, "command_name": "Reset PF to 1", "command_tag": "CMD_RESET_PF", '
+                                '"register_type": "holding", "function_code": "06", "register_address": 205, '
+                                '"no_of_registers": 1, "data_type": "INT16", "access_mode": "W", '
+                                '"parameters": ["1 = Reset PF to 1"], "description": "Reset power factor trigger."},'
+                                '{"command_number": null, "command_name": "Inverter - Daily Energy", '
+                                '"register_type": "input", "register_address": 132, "description": "Read-only register"}'
+                                "]}"
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_cmd_post)
+    try:
+        llm_cmds, llm_warns = extract_commands_via_llm(cmd_pages, pdf_path.name, "TRIO")
+        assert llm_warns == []
+        assert len(llm_cmds) == 1
+        assert llm_cmds[0].command_number == 1
+        assert llm_cmds[0].command_name == "Reset PF to 1"
+        assert llm_cmds[0].register_address == 205
+        assert llm_cmds[0].access_mode == "W"
+    finally:
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
+        get_settings.cache_clear()

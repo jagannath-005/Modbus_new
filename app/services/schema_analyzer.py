@@ -46,6 +46,12 @@ _COIL_FIELD_PRIORITY: tuple[str, ...] = (
 _COMMAND_FIELD_PRIORITY: tuple[str, ...] = (
     "command_tag",
     "parameters",
+    "register_address",
+    "function_code",
+    "register_type",
+    "data_type",
+    "no_of_registers",
+    "access_mode",
     "subsystem",
     "user_notes",
 )
@@ -306,6 +312,12 @@ def _command_sample(cmd: ExtractedCommandCandidate, extra_keys: list[str]) -> di
         "command_name": cmd.command_name,
         "command_tag": cmd.command_tag,
         "subsystem": cmd.subsystem,
+        "register_type": cmd.register_type,
+        "function_code": cmd.function_code,
+        "register_address": cmd.register_address,
+        "no_of_registers": cmd.no_of_registers,
+        "data_type": cmd.data_type,
+        "access_mode": cmd.access_mode,
         "parameters": cmd.parameters[:3] if cmd.parameters else None,
         "user_notes": (cmd.user_notes or "")[:80] or None,
     }
@@ -327,11 +339,18 @@ def _try_llm_select_important_fields(
         return None
 
     available_keys = list(coverage.keys())
+    is_command_group = table_group == "commands"
+    core_candidates_desc = (
+        "('command_number', 'command_name', 'command_tag', 'subsystem', 'parameters', "
+        "'register_type', 'function_code', 'register_address', 'no_of_registers', 'data_type', 'user_notes')"
+        if is_command_group
+        else "('address', 'name', 'register_type', 'function_code', 'data_type', 'size_words', 'access_mode')"
+    )
     prompt = {
         "task": (
-            "Analyze this Modbus table schema and select ONLY from core stored fields "
-            "('address', 'name', 'register_type', 'function_code', 'data_type', 'size_words', 'access_mode') "
+            f"Analyze this Modbus table schema and select ONLY from core stored fields {core_candidates_desc} "
             "that are essential for auto-acceptance without manual preview. "
+            "Include all well-populated core structural fields (typically >= 60% fill ratio) rather than stopping at just identifiers. "
             "Do NOT select optional display/reference columns like 'unit', 'scale_factor', 'range', 'description', or 'extra:*'."
         ),
         "table_group": table_group,
@@ -358,6 +377,17 @@ def _try_llm_select_important_fields(
             if isinstance(item, str) and item in valid_set and item not in chosen:
                 chosen.append(item)
         if not chosen:
+            return None
+        structural_pool = (
+            _COMMAND_FIELD_PRIORITY
+            if is_command_group
+            else ("data_type", "access_mode", "size_words", "function_code", "register_type")
+        )
+        has_populated_structural = any(
+            f not in mandatory and coverage.get(f, 0.0) >= 0.60
+            for f in structural_pool
+        )
+        if len(chosen) <= len(mandatory) and has_populated_structural:
             return None
         return ImportantFieldsReport(
             table_group=table_group,

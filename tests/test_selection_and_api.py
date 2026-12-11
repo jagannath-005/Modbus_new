@@ -893,3 +893,47 @@ def test_carlo_gavazzi_register_area_hex_address_and_6digit_modicon(test_client,
     assert em330_acc[300050]["protocol_address"] == 49
     assert em330_acc[304097]["register_type"] == "holding"
     assert em330_acc[304097]["protocol_address"] == 4096
+
+
+def test_schema_analyzer_rejects_two_field_llm_collapse(test_client, tmp_path: Path, monkeypatch):
+    """If LLM returns only 2 identifier fields despite populated structural fields, analyzer keeps full core schema."""
+    client, _ = test_client
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    get_settings.cache_clear()
+
+    def fake_post(url, **kwargs):
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"important_fields": ["address", "name"], "rationale": "Minimal IDs only"}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    try:
+        csv_path = tmp_path / "full_schema.csv"
+        csv_path.write_text(
+            "Register,Name,Data Type,Words,Access\n"
+            "40001,Frequency,FLOAT32,2,R\n"
+            "40003,Voltage,UINT16,1,R/W\n",
+            encoding="utf-8",
+        )
+        with csv_path.open("rb") as f:
+            prev = client.post(
+                "/api/ingest/preview",
+                data={"vendor": "SchemaVendor", "range_name": "SR", "models": "SM1"},
+                files=[("files", (csv_path.name, f, "text/csv"))],
+            ).json()
+
+        imp = prev["important_fields_analysis"][0]["important_fields"]
+        assert len(imp) > 2
+        assert {"address", "name", "data_type", "size_words", "access_mode", "function_code"}.issubset(set(imp))
+    finally:
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        get_settings.cache_clear()
