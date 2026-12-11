@@ -63,9 +63,14 @@ def select_and_classify_candidates(
     deduped = _deduplicate_candidates(raw_candidates)
     group_reports = reports if reports is not None else analyze_register_groups(deduped)
     results: list[RegisterCandidateSchema] = []
+    cat_cache: dict[tuple[str | None, str, str | None, str | None, str], str] = {}
 
     for idx, cand in enumerate(deduped, start=1):
-        category = classify_register_category(cand)
+        cat_key = (cand.chapter, cand.name, cand.description, cand.access_mode, cand.register_type)
+        category = cat_cache.get(cat_key)
+        if category is None:
+            category = classify_register_category(cand)
+            cat_cache[cat_key] = category
         report = group_reports.get((cand.source_file, cand.register_type))
         important_fields = report.important_fields if report else ["address", "name"]
         is_selected, triage_status, missing, selection_reason = _evaluate_selection(
@@ -82,9 +87,11 @@ def select_and_classify_candidates(
                 support_marker=cand.support_marker,
                 address=cand.address,
                 address_end=cand.address_end,
+                protocol_address=cand.protocol_address,
                 register_type=cand.register_type,
                 function_code=cand.function_code,
                 name=cand.name,
+                display_name=cand.display_name,
                 description=cand.description,
                 data_type=cand.data_type,
                 size_words=cand.size_words,
@@ -102,6 +109,7 @@ def select_and_classify_candidates(
                 bit_position=cand.bit_position,
                 enum_or_bitmask=cand.enum_or_bitmask,
                 extra_fields=cand.extra_fields,
+                enrichment_metadata=cand.enrichment_metadata,
                 is_selected=is_selected,
                 selection_reason=selection_reason[:118],
                 triage_status=triage_status,
@@ -155,11 +163,21 @@ def select_and_classify_commands(
                 command_number=cmd.command_number,
                 command_tag=cmd.command_tag,
                 command_name=cmd.command_name,
+                display_name=cmd.display_name,
                 subsystem=cmd.subsystem,
+                register_type=cmd.register_type,
+                function_code=cmd.function_code,
+                protocol_address=cmd.protocol_address,
+                register_address=cmd.register_address,
+                no_of_registers=cmd.no_of_registers,
+                data_type=cmd.data_type,
+                access_mode=cmd.access_mode,
+                description=cmd.description,
                 parameters=cmd.parameters,
                 user_notes=cmd.user_notes,
                 unprotected_allowed=cmd.unprotected_allowed,
                 extra_fields=cmd.extra_fields,
+                enrichment_metadata=cmd.enrichment_metadata,
                 is_selected=True,
                 selection_reason=reason,
                 triage_status=triage_status,

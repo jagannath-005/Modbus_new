@@ -1,11 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 from typing import Any
 
-import httpx
-
 from app.config import get_settings
+from app.services.llm_client import post_llm_json
 from app.services.parsers.base import (
+    ExtractedCommandCandidate,
     ExtractedRegisterCandidate,
     clean_multiline_str,
     clean_str,
@@ -74,26 +75,9 @@ _ALLOWED_REGISTER_FIELDS = {
 _ALLOWED_COIL_FIELDS = _ALLOWED_REGISTER_FIELDS | {"coil_address", "reference_register", "bit_position", "publish"}
 
 
-def _post_llm_json(system_prompt: str, user_content: str, timeout: float = 30.0) -> dict[str, Any]:
-    """Call configured OpenAI-compatible chat/completions endpoint and parse JSON response."""
-    settings = get_settings()
-    resp = httpx.post(
-        f"{settings.llm_api_base.rstrip('/')}/chat/completions",
-        headers={"Authorization": f"Bearer {settings.llm_api_key}"},
-        json={
-            "model": settings.llm_model,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            "temperature": 0,
-        },
-        timeout=timeout,
-    )
-    resp.raise_for_status()
-    content = resp.json()["choices"][0]["message"]["content"]
-    return json.loads(content)
+def _post_llm_json(system_prompt: str, user_content: str, timeout: float = 15.0) -> dict[str, Any]:
+    """Call shared IPv4 keep-alive LLM client and parse JSON response."""
+    return post_llm_json(system_prompt, user_content, timeout=timeout)
 
 
 def _build_llm_register_candidate(
@@ -172,22 +156,38 @@ def extract_registers_via_llm(
         "chapter (str|null), register_type ('holding'|'input'|'coil'|'discrete_input'|null)."
     )
 
-    for page_num, text in page_texts.items():
+    def _process_page(item: tuple[int, str]) -> tuple[list[ExtractedRegisterCandidate], str | None]:
+        page_num, text = item
         try:
-            parsed = _post_llm_json(system_prompt, text[:12000], timeout=30.0)
-            for idx, item in enumerate(parsed.get("registers", []), start=1):
-                if not isinstance(item, dict):
+            parsed = _post_llm_json(system_prompt, text[:12000], timeout=20.0)
+            page_cands: list[ExtractedRegisterCandidate] = []
+            for idx, obj in enumerate(parsed.get("registers", []), start=1):
+                if not isinstance(obj, dict):
                     continue
                 cand = _build_llm_register_candidate(
-                    item=item,
+                    item=obj,
                     source_file=source_file,
                     source_location=f"page:{page_num}:llm:{idx}",
                     product_model=product_model,
                 )
                 if cand is not None:
-                    candidates.append(cand)
+                    page_cands.append(cand)
+            return page_cands, None
         except Exception as exc:
-            warnings.append(f"LLM fallback failed on page {page_num} of '{source_file}': {exc}")
+            return [], f"LLM fallback failed on page {page_num} of '{source_file}': {exc}"
+
+    items = list(page_texts.items())
+    if len(items) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+            for page_cands, warn in pool.map(_process_page, items):
+                candidates.extend(page_cands)
+                if warn:
+                    warnings.append(warn)
+    else:
+        page_cands, warn = _process_page(items[0])
+        candidates.extend(page_cands)
+        if warn:
+            warnings.append(warn)
 
     return candidates, warnings
 
@@ -416,5 +416,88 @@ def extract_tabular_sheet_via_llm(
         if chunk_start == 0 and not chunk_cands:
             break
         extracted.extend(chunk_cands)
+
+    return extracted, warnings
+
+
+def extract_commands_via_llm(
+    page_texts: dict[int | str, str],
+    source_file: str,
+    product_model: str,
+) -> tuple[list[ExtractedCommandCandidate], list[str]]:
+    """Extract Modbus command/control instructions from PDF pages or unstructured sheets via LLM."""
+    settings = get_settings()
+    if not settings.llm_fallback_enabled or not settings.llm_api_key or not page_texts:
+        return [], []
+
+    system_prompt = (
+        "Extract Modbus command instructions, control triggers, or remote write commands (NOT ordinary telemetry registers) "
+        "from the documentation below. Return JSON: {'commands': [{'command_number': int, 'command_tag': str|null, "
+        "'command_name': str, 'display_name': str|null, 'subsystem': str|null, 'register_type': 'holding'|'coil'|null, "
+        "'function_code': str|null, 'register_address': int|null, 'no_of_registers': int|null, 'data_type': str|null, "
+        "'parameters': [str], 'user_notes': str|null, 'description': str|null, 'unprotected_allowed': bool|null}]}. "
+        "If none exist, return {'commands': []}."
+    )
+
+    def _process_cmd_page(entry: tuple[int | str, str]) -> tuple[list[ExtractedCommandCandidate], str | None]:
+        page_ref, text = entry
+        if not text or not text.strip():
+            return [], None
+        try:
+            parsed = _post_llm_json(system_prompt, text[:12000], timeout=12.0)
+        except Exception as exc:
+            return [], f"LLM command extraction failed on '{page_ref}' of '{source_file}': {exc}"
+
+        page_cmds: list[ExtractedCommandCandidate] = []
+        for idx, item in enumerate(parsed.get("commands", []) or [], start=1):
+            if not isinstance(item, dict):
+                continue
+            cmd_name = clean_str(item.get("command_name"))
+            if not cmd_name:
+                continue
+            raw_num = item.get("command_number")
+            cmd_num, _, _ = parse_address_value(raw_num)
+            if cmd_num is None:
+                cmd_num = idx
+            reg_addr, _, _ = parse_address_value(item.get("register_address"))
+            raw_params = item.get("parameters") or []
+            params = [clean_str(p) for p in raw_params if clean_str(p)] if isinstance(raw_params, list) else []
+            page_cmds.append(
+                ExtractedCommandCandidate(
+                    product_model=product_model,
+                    source_file=source_file,
+                    source_location=f"{page_ref}:llm_cmd:{idx}",
+                    command_number=cmd_num,
+                    command_name=cmd_name[:255],
+                    display_name=clean_str(item.get("display_name")),
+                    command_tag=clean_str(item.get("command_tag")),
+                    subsystem=clean_str(item.get("subsystem")),
+                    register_type=item.get("register_type") if item.get("register_type") in ("holding", "coil") else None,
+                    function_code=clean_str(item.get("function_code")),
+                    register_address=reg_addr,
+                    no_of_registers=item.get("no_of_registers") if isinstance(item.get("no_of_registers"), int) else None,
+                    data_type=normalize_data_type(item.get("data_type")) if item.get("data_type") else None,
+                    description=clean_multiline_str(item.get("description")),
+                    parameters=params,
+                    user_notes=clean_multiline_str(item.get("user_notes")),
+                    unprotected_allowed=item.get("unprotected_allowed") if isinstance(item.get("unprotected_allowed"), bool) else None,
+                )
+            )
+        return page_cmds, None
+
+    page_entries = list(page_texts.items())[:5]
+    extracted: list[ExtractedCommandCandidate] = []
+    warnings: list[str] = []
+    if len(page_entries) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(page_entries))) as pool:
+            for page_cmds, warn in pool.map(_process_cmd_page, page_entries):
+                extracted.extend(page_cmds)
+                if warn:
+                    warnings.append(warn)
+    else:
+        page_cmds, warn = _process_cmd_page(page_entries[0])
+        extracted.extend(page_cmds)
+        if warn:
+            warnings.append(warn)
 
     return extracted, warnings

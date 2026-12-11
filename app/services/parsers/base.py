@@ -19,8 +19,10 @@ class ExtractedRegisterCandidate:
     address: int
     name: str
     address_end: int | None = None
+    protocol_address: int | None = None
     register_type: str = "holding"
     function_code: str | None = None
+    display_name: str | None = None
     description: str | None = None
     data_type: str | None = None
     size_words: int | None = None
@@ -39,6 +41,7 @@ class ExtractedRegisterCandidate:
     enum_or_bitmask: dict[str, Any] | list[Any] | None = None
     support_marker: str | None = None
     extra_fields: dict[str, Any] = field(default_factory=dict)
+    enrichment_metadata: dict[str, Any] = field(default_factory=dict)
     extraction_method: str = "deterministic"
     confidence: float = 1.0
     raw_row: dict[str, Any] = field(default_factory=dict)
@@ -53,13 +56,23 @@ class ExtractedCommandCandidate:
     source_location: str
     command_number: int
     command_name: str
+    display_name: str | None = None
     command_tag: str | None = None
     subsystem: str | None = None
+    register_type: str | None = None
+    function_code: str | None = None
+    protocol_address: int | None = None
+    register_address: int | None = None
+    no_of_registers: int | None = None
+    data_type: str | None = None
+    access_mode: str | None = None
+    description: str | None = None
     parameters: list[str] = field(default_factory=list)
     user_notes: str | None = None
     unprotected_allowed: bool | None = None
     support_marker: str | None = None
     extra_fields: dict[str, Any] = field(default_factory=dict)
+    enrichment_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -80,9 +93,19 @@ COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
         "addr",
     ),
     "address_end": ("end address", "end reg", "stop address"),
-    "register_type": ("register type", "reg type", "modbus type", "table", "object type"),
+    "register_type": (
+        "register type",
+        "reg type",
+        "register area",
+        "reg area",
+        "memory area",
+        "modbus area",
+        "modbus type",
+        "object type",
+    ),
     "function_code": ("function code", "fc", "func", "modbus fc", "supported fc"),
     "name": (
+        "display name",
         "name",
         "data point",
         "datapoint",
@@ -102,6 +125,10 @@ COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "user_notes": ("user notes", "notes", "comment", "comments", "remarks"),
     "data_type": ("data type", "datatype", "type", "format", "encoding"),
     "size_words": (
+        "no. of registers",
+        "no of registers",
+        "number of registers",
+        "register count",
         "size",
         "size (int16)",
         "words",
@@ -136,6 +163,7 @@ COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
 
 EXACT_ONLY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "address": ("reference", "ref", "point ref", "coil ref"),
+    "register_type": ("table",),
     "name": ("point", "item"),
     "chapter": ("group", "block", "topic"),
     "range_raw": ("value",),
@@ -256,7 +284,7 @@ def parse_address_value(raw: Any) -> tuple[int | None, int | None, str | None]:
         return val, None, reg_map[prefix]
 
     range_match = re.match(
-        r"^(0x[0-9a-fA-F]+|\d+)\s*(?:-|–|\.\.|to)\s*(0x[0-9a-fA-F]+|\d+)$",
+        r"^(0x[0-9a-fA-F]+|\d[0-9a-fA-F]*[hH]|\d+)\s*(?:-|–|\.\.|to)\s*(0x[0-9a-fA-F]+|\d[0-9a-fA-F]*[hH]|\d+)$",
         text,
         re.IGNORECASE,
     )
@@ -266,7 +294,7 @@ def parse_address_value(raw: Any) -> tuple[int | None, int | None, str | None]:
         if start is not None:
             return start, end, infer_register_type_from_address(start)
 
-    single_match = re.match(r"^(0x[0-9a-fA-F]+|\d+)(?:\s*\(.*\))?$", text, re.IGNORECASE)
+    single_match = re.match(r"^(0x[0-9a-fA-F]+|\d[0-9a-fA-F]*[hH]|\d+)(?:\s*\(.*\))?$", text, re.IGNORECASE)
     if single_match:
         start = _parse_single_int(single_match.group(1))
         if start is not None and 0 <= start <= 1_000_000:
@@ -277,8 +305,11 @@ def parse_address_value(raw: Any) -> tuple[int | None, int | None, str | None]:
 
 def _parse_single_int(token: str) -> int | None:
     try:
-        if token.lower().startswith("0x"):
+        low = token.lower()
+        if low.startswith("0x"):
             return int(token, 16)
+        if low.endswith("h") and len(token) > 1:
+            return int(token[:-1], 16)
         return int(token)
     except ValueError:
         return None
@@ -288,9 +319,9 @@ def infer_register_type_from_address(address: int) -> str:
     """Infer Modbus register table from classic 5/6-digit addressing when omitted."""
     if 1 <= address <= 9999:
         return "holding"
-    if 10001 <= address <= 19999:
+    if 10001 <= address <= 19999 or 100001 <= address <= 199999:
         return "discrete_input"
-    if 30001 <= address <= 39999:
+    if 30001 <= address <= 39999 or 300001 <= address <= 399999:
         return "input"
     if 40001 <= address <= 49999 or 400001 <= address <= 499999:
         return "holding"
@@ -336,6 +367,8 @@ def resolve_register_type(
         10001 <= address <= 19999
         or 30001 <= address <= 39999
         or 40001 <= address <= 49999
+        or 100001 <= address <= 199999
+        or 300001 <= address <= 399999
         or 400001 <= address <= 499999
     )
     if has_standard_modicon_prefix and inferred_from_address:
@@ -348,9 +381,9 @@ def resolve_register_type(
     return (inferred_from_address or "holding").lower()
 
 
-def normalize_data_type(raw: Any) -> str | None:
-    """Normalize diverse vendor data type spellings into canonical codes."""
-    cleaned = clean_str(raw)
+@lru_cache(maxsize=2048)
+def _normalize_data_type_str(s: str) -> str | None:
+    cleaned = clean_str(s)
     if not cleaned:
         return None
     text = normalize_header(cleaned)
@@ -396,23 +429,36 @@ def normalize_data_type(raw: Any) -> str | None:
     return cleaned.upper()[:48]
 
 
+def normalize_data_type(raw: Any) -> str | None:
+    """Normalize diverse vendor data type spellings into canonical codes."""
+    if raw is None:
+        return None
+    return _normalize_data_type_str(raw if isinstance(raw, str) else str(raw))
+
+
 def infer_size_words(data_type: str | None, raw_size: Any = None) -> int | None:
-    """Parse word size or infer from normalized data type."""
+    """Parse word size or infer from normalized data type (including STRING(N)/UTF8 lengths)."""
     cleaned_size = clean_str(raw_size)
     if cleaned_size is not None:
         match = re.search(r"\d+", cleaned_size)
         if match:
             val = int(match.group(0))
-            if 0 <= val <= 256:
+            if 0 <= val <= 65535:
                 return val
-    if data_type and data_type in DATA_TYPE_WORD_SIZES:
-        return DATA_TYPE_WORD_SIZES[data_type]
+    if data_type:
+        if data_type in DATA_TYPE_WORD_SIZES:
+            return DATA_TYPE_WORD_SIZES[data_type]
+        str_match = re.match(r"^(?:STRING|CHAR|ASCII|UTF8)\s*[\[(]?(\d+)[\])]?$", data_type, re.IGNORECASE)
+        if str_match:
+            byte_len = int(str_match.group(1))
+            if 1 <= byte_len <= 512:
+                return max(1, (byte_len + 1) // 2)
     return None
 
 
-def normalize_access_mode(raw: Any) -> str | None:
-    """Normalize access strings like RO, RW, RWC, Read/Write into R, W, R/W, or RWC."""
-    cleaned = clean_str(raw)
+@lru_cache(maxsize=1024)
+def _normalize_access_mode_str(s: str) -> str | None:
+    cleaned = clean_str(s)
     if not cleaned:
         return None
     text = normalize_header(cleaned)
@@ -431,6 +477,13 @@ def normalize_access_mode(raw: Any) -> str | None:
     if "write" in text:
         return "W"
     return cleaned.upper()[:16]
+
+
+def normalize_access_mode(raw: Any) -> str | None:
+    """Normalize access strings like RO, RW, RWC, Read/Write into R, W, R/W, or RWC."""
+    if raw is None:
+        return None
+    return _normalize_access_mode_str(raw if isinstance(raw, str) else str(raw))
 
 
 def get_support_marker(val: Any) -> str | None:

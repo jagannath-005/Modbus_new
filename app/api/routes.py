@@ -23,6 +23,7 @@ from app.db.models import (
 from app.db.session import get_db
 from app.schemas.ingestion import (
     CommandOut,
+    CommandUpdateRequest,
     CommitRequest,
     CommitResponse,
     PreviewResponse,
@@ -41,6 +42,7 @@ from app.services.ingestion_service import (
     process_staged_files,
     stage_uploaded_files,
     update_register_review_status,
+    update_saved_command,
     update_saved_register,
 )
 
@@ -296,15 +298,11 @@ def _query_product_register_table(
     )
     if register_type:
         stmt = stmt.where(Register.register_type == register_type.strip().lower())
-    if category:
-        stmt = stmt.where(Register.category == category.strip().lower())
-    if chapter:
-        stmt = stmt.where(Register.chapter.ilike(f"%{chapter.strip()}%"))
     if access_mode:
         stmt = stmt.where(Register.access_mode == access_mode.strip().upper())
     if search:
         term = f"%{search.strip()}%"
-        stmt = stmt.where(Register.name.ilike(term) | Register.description.ilike(term))
+        stmt = stmt.where(Register.display_name.ilike(term))
 
     out_list: list[RegisterOut] = []
     for reg, reason in db.execute(stmt).all():
@@ -438,6 +436,22 @@ def patch_product_register_status(
         product_id=product_id,
         register_id=register_id,
         review_status=payload.review_status,
+        db=db,
+    )
+
+
+@router.patch("/products/{product_id}/commands/{command_id}", response_model=CommandOut)
+def patch_product_command(
+    product_id: int,
+    command_id: int,
+    payload: CommandUpdateRequest,
+    db: Session = Depends(get_db),
+) -> CommandOut:
+    """Manually edit a saved command instruction's fields."""
+    return update_saved_command(
+        product_id=product_id,
+        command_id=command_id,
+        payload=payload,
         db=db,
     )
 

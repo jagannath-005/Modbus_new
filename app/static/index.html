@@ -301,13 +301,9 @@
               <option value="rejected">Rejected Registers (rejected_registers)</option>
             </select>
           </div>
-          <div>
-            <label for="editAddress">Register Address</label>
-            <input id="editAddress" type="number" min="0" required />
-          </div>
-          <div>
-            <label for="editAddressEnd">End Register (optional)</label>
-            <input id="editAddressEnd" type="number" min="0" />
+          <div style="grid-column: span 2;">
+            <label for="editDisplayName">Display Name</label>
+            <input id="editDisplayName" required placeholder="Human-readable register name" />
           </div>
           <div>
             <label for="editRegisterType">Register Type</label>
@@ -318,79 +314,30 @@
               <option value="discrete_input">discrete_input</option>
             </select>
           </div>
-          <div style="grid-column: span 2;">
-            <label for="editName">Name</label>
-            <input id="editName" required />
-          </div>
           <div>
             <label for="editFunctionCode">Function Code</label>
-            <input id="editFunctionCode" placeholder="e.g. 03, 01/02" />
+            <input id="editFunctionCode" placeholder="e.g. 03, 01/02, 03 / 06 / 16" />
+          </div>
+          <div>
+            <label for="editProtocolAddress">Address (0-based)</label>
+            <input id="editProtocolAddress" type="number" min="0" />
+          </div>
+          <div>
+            <label for="editAddress">Register</label>
+            <input id="editAddress" type="number" min="0" required />
+          </div>
+          <div>
+            <label for="editSizeWords">No. of Registers</label>
+            <input id="editSizeWords" type="number" min="1" />
           </div>
           <div>
             <label for="editDataType">Data Type</label>
             <input id="editDataType" placeholder="e.g. UINT16, FLOAT32, BOOLEAN" />
           </div>
           <div>
-            <label for="editSizeWords">Words (Size)</label>
-            <input id="editSizeWords" type="number" min="1" />
-          </div>
-          <div>
-            <label for="editUnit">Unit</label>
-            <input id="editUnit" placeholder="e.g. V, A, kW, Hz" />
-          </div>
-          <div>
-            <label for="editScaleFactor">Scale Factor</label>
-            <input id="editScaleFactor" placeholder="e.g. 0.1" />
-          </div>
-          <div>
             <label for="editAccessMode">Access</label>
             <input id="editAccessMode" placeholder="e.g. R, W, R/W, RWC" />
           </div>
-          <div>
-            <label for="editRangeRaw">Range</label>
-            <input id="editRangeRaw" placeholder="e.g. 0 - 100" />
-          </div>
-          <div>
-            <label for="editDefaultValue">Default</label>
-            <input id="editDefaultValue" />
-          </div>
-          <div>
-            <label for="editNonVolatile">Non-Volatile (NV)</label>
-            <select id="editNonVolatile">
-              <option value="">Unset</option>
-              <option value="true">Y (True)</option>
-              <option value="false">N (False)</option>
-            </select>
-          </div>
-          <div>
-            <label for="editRefRegister">Ref Register</label>
-            <input id="editRefRegister" type="number" min="0" />
-          </div>
-          <div>
-            <label for="editBitPos">Bit Position</label>
-            <input id="editBitPos" type="number" min="0" />
-          </div>
-          <div>
-            <label for="editCategory">Category</label>
-            <select id="editCategory">
-              <option value="measurement">measurement</option>
-              <option value="settings">settings</option>
-              <option value="control">control</option>
-              <option value="diagnostics">diagnostics</option>
-            </select>
-          </div>
-          <div style="grid-column: span 2;">
-            <label for="editChapter">Hierarchy / Chapter</label>
-            <input id="editChapter" />
-          </div>
-        </div>
-        <div style="margin-top:10px;">
-          <label for="editDescription">Description / Notes</label>
-          <textarea id="editDescription" rows="3"></textarea>
-        </div>
-        <div id="editExtraFieldsWrap" style="margin-top:10px; display:none;">
-          <label>Custom Document Fields</label>
-          <div id="editExtraFieldsGrid" class="grid"></div>
         </div>
         <div id="editModalStatus" class="status" style="margin-top:8px;"></div>
         <div class="row-actions" style="justify-content:flex-end;">
@@ -448,9 +395,11 @@
         const jobId = startData.job_id;
         const startedAt = Date.now();
         let data = null;
+        let pollDelayMs = 400;
 
         while (!data) {
-          await new Promise(resolve => setTimeout(resolve, 1500));
+          await new Promise(resolve => setTimeout(resolve, pollDelayMs));
+          pollDelayMs = 750;
           const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
           statusEl.textContent = `Parsing & analyzing document in background... (${elapsedSec}s)`;
           const pollRes = await fetch(`/api/ingest/preview-status/${encodeURIComponent(jobId)}`);
@@ -500,11 +449,14 @@
 
     const FIELD_DISPLAY_NAMES = {
       address: "Register",
+      protocol_address: "Address",
       address_end: "End Reg",
-      name: "Name",
+      name: "Source Name",
+      display_name: "Display Name",
+      register_type: "Register Type",
       data_type: "Data Type",
       access_mode: "Access",
-      size_words: "Words",
+      size_words: "No. of Registers",
       range: "Range",
       unit: "Unit",
       scale_factor: "Scale",
@@ -518,6 +470,8 @@
       command_tag: "Tag",
       command_name: "Command Name",
       subsystem: "Subsystem",
+      register_address: "Register",
+      no_of_registers: "No. of Registers",
       parameters: "Parameters",
       user_notes: "Notes / Result"
     };
@@ -573,34 +527,35 @@
         }).join("");
     }
 
-    const REGISTER_FIELD_DEFS = [
-      { key: "address_end", label: "End Reg" },
-      { key: "name", label: "Name" },
+    const CORE_REGISTER_LEADING_COLS = [
+      { key: "display_name", label: "Display Name", format: r => r.display_name || r.name || "" },
+      { key: "register_type", label: "Register Type" },
       { key: "function_code", label: "Function Code" },
+      { key: "protocol_address", label: "Address" },
+      { key: "address", label: "Register" },
+      { key: "size_words", label: "No. of Registers" },
       { key: "data_type", label: "Data Type" },
-      { key: "size_words", label: "Words" },
-      { key: "scale_factor", label: "Scale" },
-      { key: "unit", label: "Unit" },
-      { key: "access_mode", label: "Access" },
-      { key: "range_display", label: "Range", hasValue: r => Boolean(r.range_raw || r.range_min || r.range_max), format: r => r.range_raw || [r.range_min, r.range_max].filter(Boolean).join(" - ") },
-      { key: "default_value", label: "Default" },
-      { key: "non_volatile", label: "NV", hasValue: r => r.non_volatile !== null && r.non_volatile !== undefined, format: r => (r.non_volatile ? "Y" : "N") },
-      { key: "reference_register", label: "Ref Register" },
-      { key: "bit_position", label: "Bit" },
-      { key: "description", label: "Description", multiline: true },
-      { key: "enum_or_bitmask", label: "Bitmask / Enum", hasValue: r => r.enum_or_bitmask && Object.keys(r.enum_or_bitmask).length > 0, format: r => JSON.stringify(r.enum_or_bitmask), multiline: true },
-      { key: "chapter", label: "Hierarchy / Chapter" },
-      { key: "category", label: "Category" },
-      { key: "support_marker", label: "Support" }
+      { key: "access_mode", label: "Access" }
     ];
+
+    const REGISTER_FIELD_DEFS = [];
 
     const COMMAND_FIELD_DEFS = [
       { key: "command_number", label: "Cmd #" },
+      { key: "display_name", label: "Display Name", hasValue: c => Boolean(c.display_name || c.command_name), format: c => c.display_name || c.command_name },
       { key: "command_tag", label: "Tag" },
       { key: "command_name", label: "Command Name" },
       { key: "subsystem", label: "Subsystem" },
+      { key: "register_type", label: "Register Type" },
+      { key: "function_code", label: "Function Code" },
+      { key: "protocol_address", label: "Address" },
+      { key: "register_address", label: "Register" },
+      { key: "no_of_registers", label: "No. of Registers" },
+      { key: "data_type", label: "Data Type" },
+      { key: "access_mode", label: "Access" },
       { key: "parameters", label: "Parameters", hasValue: c => (c.parameters || []).length > 0, format: c => (c.parameters || []).join("\n"), multiline: true },
       { key: "unprotected_allowed", label: "Unprotected", hasValue: c => c.unprotected_allowed !== null && c.unprotected_allowed !== undefined, format: c => (c.unprotected_allowed ? "Y" : "N") },
+      { key: "description", label: "Details", multiline: true },
       { key: "user_notes", label: "Notes / Result", multiline: true }
     ];
 
@@ -612,20 +567,6 @@
       for (const def of defs) {
         const present = rows.some(row => def.hasValue ? def.hasValue(row) : (row[def.key] !== null && row[def.key] !== undefined && row[def.key] !== ""));
         if (present) cols.push({ ...def, kind: "std" });
-      }
-      const extraKeys = [];
-      const seenExtra = new Set();
-      for (const row of rows) {
-        const extras = row.extra_fields || {};
-        for (const k of Object.keys(extras)) {
-          if (extras[k] !== null && extras[k] !== undefined && extras[k] !== "" && !seenExtra.has(k)) {
-            seenExtra.add(k);
-            extraKeys.push(k);
-          }
-        }
-      }
-      for (const k of extraKeys) {
-        cols.push({ key: k, label: k, kind: "extra", multiline: true });
       }
       cols.push(...trailingCols);
       return cols;
@@ -647,8 +588,7 @@
     }
 
     function rowSearchHaystack(row) {
-      const extras = Object.entries(row.extra_fields || {}).map(([k, v]) => `${k} ${v}`).join(" ");
-      return `${row.address ?? ""} ${row.name || ""} ${row.data_type || ""} ${row.unit || ""} ${row.scale_factor || ""} ${row.function_code || ""} ${row.chapter || ""} ${row.description || ""} ${extras}`.toLowerCase();
+      return `${row.display_name || row.name || ""} ${row.register_type || ""} ${row.function_code || ""} ${row.protocol_address ?? ""} ${row.address ?? ""} ${row.size_words ?? ""} ${row.data_type || ""} ${row.access_mode || ""}`.toLowerCase();
     }
 
     function getFilteredCandidates() {
@@ -698,8 +638,7 @@
             }
           },
           { key: "product_model", label: "Model" },
-          { key: "register_type", label: "Type" },
-          { key: "address", label: "Register" }
+          ...CORE_REGISTER_LEADING_COLS
         ],
         [
           { label: "Missing Important", render: c => (c.missing_important_fields || []).length ? c.missing_important_fields.map(f => `<span class="badge skip">${escapeHtml(formatFieldLabel(f))}</span>`).join(" ") : '<span class="status">—</span>' },
@@ -906,10 +845,7 @@
         const cols = discoverDynamicColumns(
           rows,
           REGISTER_FIELD_DEFS,
-          [
-            { key: "register_type", label: "Type" },
-            { key: "address", label: "Register" }
-          ],
+          CORE_REGISTER_LEADING_COLS,
           [
             { label: "Reason", render: r => `<span class="badge ${targetStatus === "rejected" ? "ok" : "skip"}">${escapeHtml(r.selection_reason || "")}</span>` },
             {
@@ -1064,44 +1000,14 @@
       document.getElementById("editModalSubtitle").textContent = subtitle;
       document.getElementById("editModalStatus").textContent = "";
       document.getElementById("editReviewStatus").value = initialStatus;
-      document.getElementById("editAddress").value = row.address ?? "";
-      document.getElementById("editAddressEnd").value = row.address_end ?? "";
+      document.getElementById("editDisplayName").value = row.display_name || row.name || "";
       document.getElementById("editRegisterType").value = row.register_type || "holding";
-      document.getElementById("editName").value = row.name || "";
       document.getElementById("editFunctionCode").value = row.function_code || "";
-      document.getElementById("editDataType").value = row.data_type || "";
+      document.getElementById("editProtocolAddress").value = row.protocol_address ?? "";
+      document.getElementById("editAddress").value = row.address ?? "";
       document.getElementById("editSizeWords").value = row.size_words ?? "";
-      document.getElementById("editUnit").value = row.unit || "";
-      document.getElementById("editScaleFactor").value = row.scale_factor || "";
+      document.getElementById("editDataType").value = row.data_type || "";
       document.getElementById("editAccessMode").value = row.access_mode || "";
-      document.getElementById("editRangeRaw").value =
-        row.range_raw || [row.range_min, row.range_max].filter(Boolean).join(" - ");
-      document.getElementById("editDefaultValue").value = row.default_value || "";
-      document.getElementById("editNonVolatile").value =
-        row.non_volatile === true ? "true" : (row.non_volatile === false ? "false" : "");
-      document.getElementById("editRefRegister").value = row.reference_register ?? "";
-      document.getElementById("editBitPos").value = row.bit_position ?? "";
-      document.getElementById("editCategory").value = row.category || "measurement";
-      document.getElementById("editChapter").value = row.chapter || "";
-      document.getElementById("editDescription").value = row.description || "";
-
-      const extraWrap = document.getElementById("editExtraFieldsWrap");
-      const extraGrid = document.getElementById("editExtraFieldsGrid");
-      const extras = row.extra_fields || {};
-      const extraKeys = Object.keys(extras);
-      if (extraKeys.length) {
-        extraWrap.style.display = "block";
-        extraGrid.innerHTML = extraKeys.map((k, idx) => `
-          <div>
-            <label for="editExtra_${idx}">${escapeHtml(k)}</label>
-            <input id="editExtra_${idx}" data-extra-key="${escapeHtml(k)}" value="${escapeHtml(extras[k] ?? "")}" />
-          </div>
-        `).join("");
-      } else {
-        extraWrap.style.display = "none";
-        extraGrid.innerHTML = "";
-      }
-
       document.getElementById("editModal").style.display = "flex";
     }
 
@@ -1143,43 +1049,19 @@
     }
 
     function _collectEditPayload() {
-      const nvRaw = document.getElementById("editNonVolatile").value;
-      const rangeVal = document.getElementById("editRangeRaw").value.trim();
-      const extraFields = {};
-      for (const el of document.querySelectorAll("#editExtraFieldsGrid input[data-extra-key]")) {
-        const key = el.getAttribute("data-extra-key");
-        const val = el.value.trim();
-        if (val !== "") extraFields[key] = val;
-      }
-      const payload = {
+      const disp = document.getElementById("editDisplayName").value.trim();
+      return {
         review_status: document.getElementById("editReviewStatus").value,
-        address: parseInt(document.getElementById("editAddress").value, 10),
-        address_end: _parseOptInt("editAddressEnd"),
+        display_name: disp,
+        name: disp,
         register_type: document.getElementById("editRegisterType").value,
-        name: document.getElementById("editName").value.trim(),
         function_code: document.getElementById("editFunctionCode").value.trim() || null,
-        data_type: document.getElementById("editDataType").value.trim() || null,
+        protocol_address: _parseOptInt("editProtocolAddress"),
+        address: parseInt(document.getElementById("editAddress").value, 10),
         size_words: _parseOptInt("editSizeWords"),
-        unit: document.getElementById("editUnit").value.trim() || null,
-        scale_factor: document.getElementById("editScaleFactor").value.trim() || null,
+        data_type: document.getElementById("editDataType").value.trim() || null,
         access_mode: document.getElementById("editAccessMode").value.trim() || null,
-        range_raw: rangeVal || null,
-        range_min: rangeVal ? undefined : null,
-        range_max: rangeVal ? undefined : null,
-        default_value: document.getElementById("editDefaultValue").value.trim() || null,
-        non_volatile: nvRaw === "" ? null : nvRaw === "true",
-        reference_register: _parseOptInt("editRefRegister"),
-        bit_position: _parseOptInt("editBitPos"),
-        category: document.getElementById("editCategory").value,
-        chapter: document.getElementById("editChapter").value.trim() || null,
-        description: document.getElementById("editDescription").value.trim() || null,
       };
-      if (document.querySelectorAll("#editExtraFieldsGrid input[data-extra-key]").length) {
-        payload.extra_fields = extraFields;
-      }
-      if (payload.range_min === undefined) delete payload.range_min;
-      if (payload.range_max === undefined) delete payload.range_max;
-      return payload;
     }
 
     async function saveEditModal(e) {
@@ -1188,8 +1070,8 @@
       const statusEl = document.getElementById("editModalStatus");
       const saveBtn = document.getElementById("editModalSaveBtn");
       const payload = _collectEditPayload();
-      if (!payload.name || Number.isNaN(payload.address)) {
-        statusEl.textContent = "Register address and name are required.";
+      if (!payload.display_name || Number.isNaN(payload.address)) {
+        statusEl.textContent = "Display Name and Register are required.";
         return;
       }
 
@@ -1198,10 +1080,6 @@
         if (!cand) return;
         const { review_status, ...fieldEdits } = payload;
         Object.assign(cand, fieldEdits);
-        if (!payload.range_raw) {
-          cand.range_min = null;
-          cand.range_max = null;
-        }
         cand.is_selected = review_status === "accepted";
         cand.selection_reason = cand.is_selected ? "user_edited_accepted" : "user_rejected";
         regState.set(cand.candidate_id, cand.is_selected);
@@ -1225,7 +1103,7 @@
         const updated = await parseApiResponse(res, "Update failed");
         closeEditModal();
         document.getElementById("dbActionStatus").textContent =
-          `Updated register ${updated.address} (${updated.name}) in ${updated.review_status}_registers table.`;
+          `Updated register ${updated.address} (${updated.display_name}) in ${updated.review_status}_registers table.`;
         await loadProducts();
         await loadProductDetails(productId, activeProductName || "");
       } catch (err) {

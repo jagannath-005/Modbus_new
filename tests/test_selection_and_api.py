@@ -185,13 +185,13 @@ def test_dynamic_extra_columns_and_auto_triage_preview_split(test_client, tmp_pa
     client, _ = test_client
     custom_csv = tmp_path / "custom_vendor.csv"
     custom_csv.write_text(
-        "Register,Point Name,Data Type,Scale,Byte Order,Polling Group\n"
-        "40100,Active Energy,UINT32,0.1,Big-Endian,Fast_1s\n"
-        "40102,Reactive Energy,INT32,0.1,Big-Endian,Fast_1s\n"
-        "40104,Voltage Spike Count,UINT16,1,Big-Endian,Medium_5s\n"
+        "Register,Point Name,Data Type,Access,Byte Order,Polling Group\n"
+        "40100,Active Energy,UINT32,R,Big-Endian,Fast_1s\n"
+        "40102,Reactive Energy,INT32,R,Big-Endian,Fast_1s\n"
+        "40104,Voltage Spike Count,UINT16,R/W,Big-Endian,Medium_5s\n"
         "40106,Incomplete Sensor,,,Big-Endian,Fast_1s\n"
         "40108,Partial Sensor,UINT16,,,Fast_1s\n"
-        "40110,Reserved Block,UINT16,1,Big-Endian,Slow\n",
+        "40110,Reserved Block,UINT16,R,Big-Endian,Slow\n",
         encoding="utf-8",
     )
 
@@ -219,7 +219,12 @@ def test_dynamic_extra_columns_and_auto_triage_preview_split(test_client, tmp_pa
         f"/api/products/{prod['product_id']}/registers",
         params={"review_status": "accepted"},
     ).json()[0]
-    assert saved_40100["extra_fields"] == {"Byte Order": "Big-Endian", "Polling Group": "Fast_1s"}
+    assert saved_40100["display_name"] == "Active Energy"
+    assert saved_40100["data_type"] == "UINT32"
+    assert saved_40100["protocol_address"] == 99
+    assert "extra_fields" not in saved_40100
+    assert "unit" not in saved_40100
+    assert "range_min" not in saved_40100
 
     # Clearing old saved DB records while a preview is staged preserves the staged preview job
     assert client.delete("/api/records").status_code == 200
@@ -561,39 +566,37 @@ def test_manual_edit_preview_accepted_and_rejected_registers(test_client, tmp_pa
 
     m1_acc = {r["address"]: r for r in client.get(f"/api/products/{m1_id}/accepted-registers").json()}
     m1_rej = {r["address"]: r for r in client.get(f"/api/products/{m1_id}/rejected-registers").json()}
-    assert m1_acc[3002]["name"] == "Edited Frequency"
-    assert m1_acc[3002]["unit"] == "Hz"
-    assert m1_acc[3002]["range_min"] == "45"
-    assert m1_acc[3002]["range_max"] == "65"
-    assert m1_rej[3004]["name"] == "Manually Rejected Row"
+    assert m1_acc[3002]["display_name"] == "Edited Frequency"
+    assert m1_acc[3002]["data_type"] == "FLOAT32"
+    assert m1_rej[3004]["display_name"] == "Manually Rejected Row"
 
     # Edit M1's saved accepted register (3000 Voltage L1): M2's shared Register 3000 MUST remain unchanged
     reg_3000 = m1_acc[3000]
     patch_acc_resp = client.patch(
         f"/api/products/{m1_id}/registers/{reg_3000['id']}",
-        json={"name": "Voltage L1 Edited", "unit": "kV", "range_raw": "0 - 10"},
+        json={"display_name": "Voltage L1 Edited", "access_mode": "R/W", "size_words": 4},
     )
     assert patch_acc_resp.status_code == 200, patch_acc_resp.text
     edited_acc = patch_acc_resp.json()
-    assert edited_acc["name"] == "Voltage L1 Edited"
-    assert edited_acc["unit"] == "kV"
-    assert edited_acc["range_max"] == "10"
+    assert edited_acc["display_name"] == "Voltage L1 Edited"
+    assert edited_acc["access_mode"] == "R/W"
+    assert edited_acc["size_words"] == 4
     assert edited_acc["review_status"] == "accepted"
 
     m2_acc = {r["address"]: r for r in client.get(f"/api/products/{m2_id}/accepted-registers").json()}
-    assert m2_acc[3000]["name"] == "Voltage L1"
-    assert m2_acc[3000]["unit"] == "V"
+    assert m2_acc[3000]["display_name"] == "Voltage L1"
+    assert m2_acc[3000]["access_mode"] == "R"
 
     # Edit M1's rejected register (3004) and move it directly to accepted_registers
     reg_3004 = m1_rej[3004]
     patch_rej_resp = client.patch(
         f"/api/products/{m1_id}/registers/{reg_3004['id']}",
-        json={"name": "Restored Signal", "data_type": "UINT16", "unit": "A", "review_status": "accepted"},
+        json={"display_name": "Restored Signal", "data_type": "UINT16", "access_mode": "R", "review_status": "accepted"},
     )
     assert patch_rej_resp.status_code == 200, patch_rej_resp.text
     restored = patch_rej_resp.json()
     assert restored["review_status"] == "accepted"
-    assert restored["name"] == "Restored Signal"
+    assert restored["display_name"] == "Restored Signal"
 
     assert len(client.get(f"/api/products/{m1_id}/rejected-registers").json()) == 0
     assert len(client.get(f"/api/products/{m1_id}/accepted-registers").json()) == 5
@@ -685,3 +688,208 @@ def test_async_preview_endpoints(test_client, tmp_path: Path):
     assert final_payload is not None
     assert final_payload["auto_accepted_registers"] == 1
     assert client.get(f"/api/ingest/preview-status/{job_id}").status_code == 404
+
+
+def test_enrichment_populates_display_name_address_register_fc_words_and_commands(test_client, tmp_path: Path):
+    """Heuristics populate Display Name, Register Type, FC, 0-based Address, Register, Words, Data Type & Commands in DB."""
+    client, _ = test_client
+    xlsx_path = tmp_path / "enriched_map.xlsx"
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws_reg = wb.active
+    ws_reg.title = "Holding Registers"
+    ws_reg.append(["Register", "Name", "Data Type", "Length # registers", "Access", "Unit", "Description"])
+    ws_reg.append([40001, "voltage_l1_avg", "FLOAT32", 2, "R", "V", "Line 1 voltage"])
+    ws_reg.append([40003, "Register_40003", "UINT16", 1, "R/W", "", "Relay Trip Threshold"])
+    ws_reg.append([43211, "Load Identifier (#1 to #42)", "ASCII", 420, "R", "", "42 branch strings"])
+    ws_reg.append([5000, "Command Semaphore", "UINT16", 1, "R/W", "", "Command trigger register"])
+
+    ws_cmd = wb.create_sheet("Commands")
+    ws_cmd.append(["Subsystem", "Command Number", "Command Tag", "Command Name", "Parameters", "User Notes"])
+    ws_cmd.append(["SYSTEM", 1, "C_RESET_ENERGY", "Reset Energy Counters", "(5000) Command Semaphore", "Clears energy accumulators"])
+
+    ws_coil = wb.create_sheet("Coils")
+    ws_coil.append(["Coil", "Name", "Data Type", "Access"])
+    ws_coil.append([38400, "Base Unit Digital Input 1 Validity", "BOOLEAN", "R"])
+    wb.save(xlsx_path)
+
+    with xlsx_path.open("rb") as f:
+        resp = client.post(
+            "/api/ingest/preview",
+            data={"vendor": "EnrichVendor", "range_name": "EnrichRange", "models": "E100"},
+            files=[("files", (xlsx_path.name, f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
+        )
+    assert resp.status_code == 200, resp.text
+
+    products = {p["model_name"]: p for p in client.get("/api/products").json()}
+    pid = products["E100"]["product_id"]
+
+    acc = {r["address"]: r for r in client.get(f"/api/products/{pid}/accepted-registers").json()}
+    assert acc[40001]["display_name"] == "Voltage L1 Avg"
+    assert acc[40001]["register_type"] == "holding"
+    assert acc[40001]["function_code"] == "03"
+    assert acc[40001]["protocol_address"] == 0
+    assert acc[40001]["address"] == 40001
+    assert acc[40001]["size_words"] == 2
+    assert acc[40001]["data_type"] == "FLOAT32"
+    assert acc[40001]["access_mode"] == "R"
+    assert set(acc[40001].keys()) == {
+        "id",
+        "display_name",
+        "register_type",
+        "function_code",
+        "protocol_address",
+        "address",
+        "size_words",
+        "data_type",
+        "access_mode",
+        "review_status",
+        "selection_reason",
+    }
+
+    assert acc[40003]["display_name"] == "Relay Trip Threshold"
+    assert acc[40003]["protocol_address"] == 2
+    assert acc[40003]["function_code"] == "03 / 06 / 16"
+    assert acc[40003]["size_words"] == 1
+    assert acc[43211]["size_words"] == 420
+    assert acc[43211]["data_type"] == "UTF8"
+    assert acc[43211]["protocol_address"] == 3210
+    assert acc[38400]["register_type"] == "coil"
+    assert acc[38400]["protocol_address"] == 38399
+
+    cmds = client.get(f"/api/products/{pid}/commands").json()
+    assert len(cmds) == 1
+    cmd = cmds[0]
+    assert cmd["display_name"] == "Reset Energy Counters"
+    assert cmd["register_type"] == "holding"
+    assert cmd["function_code"] == "06 / 16"
+    assert cmd["register_address"] == 5000
+    assert cmd["protocol_address"] == 4999
+    assert cmd["no_of_registers"] == 1
+    assert cmd["data_type"] == "UINT16"
+    assert "Clears energy accumulators" in (cmd["description"] or "")
+
+    patch_cmd = client.patch(
+        f"/api/products/{pid}/commands/{cmd['id']}",
+        json={"display_name": "Reset All Energy", "function_code": "16"},
+    )
+    assert patch_cmd.status_code == 200, patch_cmd.text
+    assert patch_cmd.json()["display_name"] == "Reset All Energy"
+    assert patch_cmd.json()["function_code"] == "16"
+
+
+def test_llm_enrichment_and_pdf_command_extraction(test_client, tmp_path: Path, monkeypatch):
+    """Optional LLM enriches incomplete registers and extracts PDF command instructions into modbus_commands."""
+    from types import SimpleNamespace
+    import httpx
+    import pymupdf
+
+    client, _ = test_client
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "true")
+    get_settings.cache_clear()
+
+    pdf_path = tmp_path / "cmd_manual.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text(
+        (50, 50),
+        "Modbus Register Map\n"
+        "Address | Name | Unit\n"
+        "40001 | Register_40001 | V\n"
+        "40003 | Register_40003 | A\n\n"
+        "Command Interface\n"
+        "Write command 12 to holding register 5000 (Function Code 16) to Reset Peak Demand.",
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    def fake_post(url, **kwargs):
+        sys_msg = kwargs["json"]["messages"][0]["content"]
+        if "Extract Modbus register" in sys_msg:
+            content = '{"registers": [{"address": 40001, "name": "Register_40001", "unit": "V", "register_type": "holding"}]}'
+        elif "Extract Modbus command instructions" in sys_msg:
+            content = (
+                '{"commands": [{"command_number": 12, "command_name": "Reset Peak Demand", '
+                '"display_name": "Reset Peak Demand", "register_type": "holding", '
+                '"function_code": "16", "register_address": 5000, "no_of_registers": 1, '
+                '"data_type": "UINT16", "parameters": ["5000 Command Code"], "description": "Resets peak demand."}]}'
+            )
+        elif "Modbus protocol engineer" in sys_msg:
+            content = (
+                '{"items": [{"idx": 0, "display_name": "Line Voltage L1-N", "register_type": "holding", '
+                '"function_code": "03", "no_of_registers": 2, "data_type": "FLOAT32", '
+                '"description": "Measured phase L1 to neutral RMS voltage"}]}'
+            )
+        else:
+            content = '{"important_fields": ["address", "name"], "rationale": "Basic core identifiers"}'
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"choices": [{"message": {"content": content}}]},
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    try:
+        with pdf_path.open("rb") as f:
+            resp = client.post(
+                "/api/ingest/preview",
+                data={"vendor": "PdfCmdVendor", "range_name": "PdfRange", "models": "P1"},
+                files=[("files", (pdf_path.name, f, "application/pdf"))],
+            )
+        assert resp.status_code == 200, resp.text
+        prev = resp.json()
+        assert prev["total_commands"] >= 1
+
+        products = {p["model_name"]: p for p in client.get("/api/products").json()}
+        pid = products["P1"]["product_id"]
+        acc = client.get(f"/api/products/{pid}/accepted-registers").json()
+        assert len(acc) == 1
+        assert acc[0]["display_name"] == "Line Voltage L1-N"
+        assert acc[0]["data_type"] == "FLOAT32"
+        assert acc[0]["size_words"] == 2
+        assert acc[0]["protocol_address"] == 0
+
+        cmds = client.get(f"/api/products/{pid}/commands").json()
+        assert len(cmds) == 1
+        assert cmds[0]["command_number"] == 12
+        assert cmds[0]["register_address"] == 5000
+        assert cmds[0]["function_code"] == "16"
+    finally:
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
+        get_settings.cache_clear()
+
+
+def test_carlo_gavazzi_register_area_hex_address_and_6digit_modicon(test_client, tmp_path: Path):
+    """Carlo Gavazzi CSV maps Register Area (not Source Table), Physical Address hex (0000h -> 0), and auto-accepts dimensionless rows."""
+    client, _ = test_client
+    csv_path = tmp_path / "carlo_gavazzi.csv"
+    csv_path.write_text(
+        "Category,Sub Category,Description,Modicon Register,Physical Address,Length (words),Data Type,Register Area,Function Code,Access,Units,Scale / Weight,Model Applicability,EM330,ET330,Source Table\n"
+        "Measurements,Voltage,Phase 1 line-to-neutral voltage,300001,0000h,2,INT32,Input Register,03 / 04,R,V,x0.1,All,Y,Y,Table 2.4-1\n"
+        "Measurements,Current,Phase 1 current,300013,000Ch,2,INT32,Input Register,03 / 04,R,A,x0.001,All,Y,Y,Table 2.4-1\n"
+        "Measurements,Power factor,System power factor,300050,0031h,1,INT16,Input Register,03 / 04,R,—,x0.001,All,Y,Y,Table 2.4-1\n"
+        "Configuration,Password,Password (EM models),304097,1000h,1,UINT16,Holding Register,03 / 04 read; 06 write,RW,—,—,EM models,Y,0,Table 2.9-1\n",
+        encoding="utf-8",
+    )
+    with csv_path.open("rb") as f:
+        resp = client.post(
+            "/api/ingest/preview",
+            data={"vendor": "Carlo Gavazzi", "range_name": "EM300", "models": "EM330, ET330"},
+            files=[("files", (csv_path.name, f, "text/csv"))],
+        )
+    assert resp.status_code == 200, resp.text
+    prev = resp.json()
+    assert prev["pending_preview_registers"] == 0
+    assert prev["auto_accepted_registers"] == 7
+    assert prev["auto_rejected_registers"] == 1
+
+    products = {p["model_name"]: p for p in client.get("/api/products").json()}
+    em330_acc = {r["address"]: r for r in client.get(f"/api/products/{products['EM330']['product_id']}/accepted-registers").json()}
+    assert em330_acc[300001]["register_type"] == "input"
+    assert em330_acc[300001]["protocol_address"] == 0
+    assert em330_acc[300013]["protocol_address"] == 12
+    assert em330_acc[300050]["protocol_address"] == 49
+    assert em330_acc[304097]["register_type"] == "holding"
+    assert em330_acc[304097]["protocol_address"] == 4096

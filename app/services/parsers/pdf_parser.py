@@ -265,6 +265,35 @@ def extract_pdf_pages_text(file_path: Path, page_numbers: list[int]) -> dict[int
     return result
 
 
+def extract_pdf_command_pages_text(file_path: Path, max_pages: int = 4) -> dict[int, str]:
+    """Return raw text for PDF pages likely containing Modbus command/control instructions."""
+    result: dict[int, str] = {}
+    doc = pymupdf.open(str(file_path))
+    try:
+        for idx in range(len(doc)):
+            txt = doc[idx].get_text("text")
+            low = txt.lower()
+            if any(
+                kw in low
+                for kw in (
+                    "command",
+                    "semaphore",
+                    "control word",
+                    "remote control",
+                    "reset",
+                    "function code 05",
+                    "function code 06",
+                    "function code 16",
+                )
+            ):
+                result[idx + 1] = txt
+                if len(result) >= max_pages:
+                    break
+    finally:
+        doc.close()
+    return result
+
+
 def _extract_page_lines_with_y(page: pymupdf.Page) -> list[tuple[float, float, str]]:
     lines: list[tuple[float, float, str]] = []
     data = page.get_text("dict")

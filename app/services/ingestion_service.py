@@ -25,6 +25,8 @@ from app.db.models import (
 )
 from app.schemas.ingestion import (
     CommandCandidateSchema,
+    CommandOut,
+    CommandUpdateRequest,
     CommitRequest,
     CommitResponse,
     FileParseSummary,
@@ -33,6 +35,7 @@ from app.schemas.ingestion import (
     RegisterOut,
     RegisterUpdateRequest,
 )
+from app.services.enrichment_service import enrich_candidates_and_commands
 from app.services.parsers.base import (
     ExtractedCommandCandidate,
     ExtractedRegisterCandidate,
@@ -41,8 +44,12 @@ from app.services.parsers.base import (
     parse_range_bounds,
 )
 from app.services.parsers.excel_parser import parse_excel_file
-from app.services.parsers.llm_fallback import extract_registers_via_llm
-from app.services.parsers.pdf_parser import extract_pdf_pages_text, parse_pdf_file
+from app.services.parsers.llm_fallback import extract_commands_via_llm, extract_registers_via_llm
+from app.services.parsers.pdf_parser import (
+    extract_pdf_command_pages_text,
+    extract_pdf_pages_text,
+    parse_pdf_file,
+)
 from app.services.selection_service import (
     select_and_classify_candidates,
     select_and_classify_commands,
@@ -152,6 +159,12 @@ def process_staged_files(
                 warnings.extend(llm_warnings)
                 if llm_cands and pdf_model not in detected_models:
                     detected_models.append(pdf_model)
+            if not cmds and settings.llm_fallback_enabled and settings.llm_api_key:
+                cmd_pages = extract_pdf_command_pages_text(saved_path)
+                if cmd_pages:
+                    llm_cmds, llm_cmd_warns = extract_commands_via_llm(cmd_pages, filename, pdf_model)
+                    raw_commands.extend(llm_cmds)
+                    warnings.extend(llm_cmd_warns)
             raw_commands.extend(cmds)
             for ref_key, entries in ref_tables.items():
                 merged_ref_tables.setdefault(ref_key, []).extend(entries)
@@ -168,6 +181,7 @@ def process_staged_files(
             }
         )
 
+    enrich_candidates_and_commands(raw_candidates, raw_commands, merged_ref_tables)
     triaged_candidates, reg_reports = select_and_classify_candidates(raw_candidates)
     triaged_commands, cmd_report = select_and_classify_commands(raw_commands)
     raw_candidates.clear()
@@ -468,28 +482,14 @@ def _persist_records_batch(
             seen_new_hashes.add(content_hash)
             new_reg_dicts.append(
                 {
-                    "address": cand.address,
-                    "address_end": cand.address_end,
+                    "display_name": cand.display_name or cand.name,
                     "register_type": cand.register_type,
                     "function_code": cand.function_code,
-                    "name": cand.name,
-                    "description": cand.description,
-                    "data_type": cand.data_type,
+                    "protocol_address": cand.protocol_address,
+                    "address": cand.address,
                     "size_words": cand.size_words,
-                    "scale_factor": cand.scale_factor,
-                    "unit": cand.unit,
+                    "data_type": cand.data_type,
                     "access_mode": cand.access_mode,
-                    "chapter": cand.chapter,
-                    "category": cand.category,
-                    "default_value": cand.default_value,
-                    "range_min": cand.range_min,
-                    "range_max": cand.range_max,
-                    "range_raw": cand.range_raw,
-                    "non_volatile": cand.non_volatile,
-                    "reference_register": cand.reference_register,
-                    "bit_position": cand.bit_position,
-                    "enum_or_bitmask": cand.enum_or_bitmask,
-                    "extra_fields": cand.extra_fields or None,
                     "content_hash": content_hash,
                 }
             )
@@ -528,76 +528,101 @@ def _persist_records_batch(
         job_id=job_id,
     )
 
-    # Batch-upsert ModbusCommand rows and single-table ProductCommand relations
+    # Batch-upsert ModbusCommand rows and ProductCommand relations via SQLAlchemy Core
     cmd_hashes = [
         (cmd, compute_command_content_hash(cmd))
         for cmd, _ in command_items
     ]
     unique_cmd_hashes = list({h for _, h in cmd_hashes})
-    cmd_by_hash: dict[str, ModbusCommand] = {}
+    cmd_id_by_hash: dict[str, int] = {}
     for i in range(0, len(unique_cmd_hashes), 1000):
         chunk = unique_cmd_hashes[i : i + 1000]
-        for db_cmd in db.scalars(
-            select(ModbusCommand).where(ModbusCommand.content_hash.in_(chunk))
+        for cid, chash in db.execute(
+            select(ModbusCommand.id, ModbusCommand.content_hash).where(ModbusCommand.content_hash.in_(chunk))
         ).all():
-            cmd_by_hash[db_cmd.content_hash] = db_cmd
+            cmd_id_by_hash[chash] = cid
 
-    new_commands: list[ModbusCommand] = []
+    new_cmd_dicts: list[dict[str, Any]] = []
+    seen_new_cmd_hashes: set[str] = set()
     for cmd, cmd_hash in cmd_hashes:
-        if cmd_hash not in cmd_by_hash:
-            db_cmd = ModbusCommand(
-                command_number=cmd.command_number,
-                command_tag=cmd.command_tag,
-                command_name=cmd.command_name,
-                subsystem=cmd.subsystem,
-                parameters=cmd.parameters,
-                user_notes=cmd.user_notes,
-                unprotected_allowed=cmd.unprotected_allowed,
-                extra_fields=cmd.extra_fields or None,
-                content_hash=cmd_hash,
+        if cmd_hash not in cmd_id_by_hash and cmd_hash not in seen_new_cmd_hashes:
+            seen_new_cmd_hashes.add(cmd_hash)
+            new_cmd_dicts.append(
+                {
+                    "command_number": cmd.command_number,
+                    "command_tag": cmd.command_tag,
+                    "command_name": cmd.command_name,
+                    "display_name": cmd.display_name,
+                    "subsystem": cmd.subsystem,
+                    "register_type": cmd.register_type,
+                    "function_code": cmd.function_code,
+                    "protocol_address": cmd.protocol_address,
+                    "register_address": cmd.register_address,
+                    "no_of_registers": cmd.no_of_registers,
+                    "data_type": cmd.data_type,
+                    "access_mode": cmd.access_mode,
+                    "description": cmd.description,
+                    "parameters": cmd.parameters,
+                    "user_notes": cmd.user_notes,
+                    "unprotected_allowed": cmd.unprotected_allowed,
+                    "content_hash": cmd_hash,
+                }
             )
-            new_commands.append(db_cmd)
-            cmd_by_hash[cmd_hash] = db_cmd
 
-    commands_upserted = len(new_commands)
-    if new_commands:
-        db.add_all(new_commands)
-        db.flush()
-
-    existing_cmd_rels: dict[tuple[int, int], ProductCommand] = {}
-    if product_ids:
-        for rel in db.scalars(
-            select(ProductCommand).where(ProductCommand.product_id.in_(product_ids))
+    commands_upserted = len(new_cmd_dicts)
+    for i in range(0, len(new_cmd_dicts), 1000):
+        chunk = new_cmd_dicts[i : i + 1000]
+        for cid, chash in db.execute(
+            insert(ModbusCommand).returning(ModbusCommand.id, ModbusCommand.content_hash), chunk
         ).all():
-            existing_cmd_rels[(rel.product_id, rel.command_id)] = rel
+            cmd_id_by_hash[chash] = cid
 
-    new_cmd_rels: list[ProductCommand] = []
+    existing_cmd_rels: dict[tuple[int, int], int] = {}
+    if product_ids and cmd_hashes:
+        for rel_id, pid, cid in db.execute(
+            select(ProductCommand.id, ProductCommand.product_id, ProductCommand.command_id).where(
+                ProductCommand.product_id.in_(product_ids)
+            )
+        ).all():
+            existing_cmd_rels[(pid, cid)] = rel_id
+
+    to_add_cmd_rels: list[dict[str, Any]] = []
+    seen_new_cmd_rels: set[tuple[int, int]] = set()
+    cmd_updates_by_meta: dict[tuple[bool, str, str | None], list[int]] = {}
     command_relations_saved = 0
     for cmd, cmd_hash in cmd_hashes:
-        product = products_by_model[cmd.product_model]
-        db_cmd = cmd_by_hash[cmd_hash]
-        rel_key = (product.id, db_cmd.id)
-        existing_cmd_rel = existing_cmd_rels.get(rel_key)
-        if existing_cmd_rel is None:
-            new_cmd_rel = ProductCommand(
-                product_id=product.id,
-                command_id=db_cmd.id,
-                job_id=job_id,
-                is_selected=cmd.is_selected,
-                selection_reason=cmd.selection_reason[:118],
-                support_marker=cmd.support_marker,
-            )
-            new_cmd_rels.append(new_cmd_rel)
-            existing_cmd_rels[rel_key] = new_cmd_rel
-            command_relations_saved += 1
+        pid = products_by_model[cmd.product_model].id
+        cid = cmd_id_by_hash[cmd_hash]
+        rel_key = (pid, cid)
+        reason = cmd.selection_reason[:118]
+        existing_rel_id = existing_cmd_rels.get(rel_key)
+        if existing_rel_id is None:
+            if rel_key not in seen_new_cmd_rels:
+                seen_new_cmd_rels.add(rel_key)
+                to_add_cmd_rels.append(
+                    {
+                        "product_id": pid,
+                        "command_id": cid,
+                        "job_id": job_id,
+                        "is_selected": cmd.is_selected,
+                        "selection_reason": reason,
+                        "support_marker": cmd.support_marker,
+                    }
+                )
+                command_relations_saved += 1
         else:
-            existing_cmd_rel.job_id = job_id
-            existing_cmd_rel.is_selected = cmd.is_selected
-            existing_cmd_rel.selection_reason = cmd.selection_reason[:118]
-            existing_cmd_rel.support_marker = cmd.support_marker
+            cmd_updates_by_meta.setdefault((cmd.is_selected, reason, cmd.support_marker), []).append(existing_rel_id)
 
-    if new_cmd_rels:
-        db.add_all(new_cmd_rels)
+    for i in range(0, len(to_add_cmd_rels), 2000):
+        db.execute(insert(ProductCommand), to_add_cmd_rels[i : i + 2000])
+
+    for (is_sel, reason, marker), rel_ids in cmd_updates_by_meta.items():
+        for i in range(0, len(rel_ids), 800):
+            db.execute(
+                update(ProductCommand)
+                .where(ProductCommand.id.in_(rel_ids[i : i + 800]))
+                .values(job_id=job_id, is_selected=is_sel, selection_reason=reason, support_marker=marker)
+            )
 
     for ref_type, entries in (reference_tables or {}).items():
         if not entries:
@@ -749,6 +774,7 @@ def update_register_review_status(
 
 
 _EDITABLE_OPTIONAL_STR_FIELDS = (
+    "display_name",
     "function_code",
     "description",
     "scale_factor",
@@ -759,7 +785,7 @@ _EDITABLE_OPTIONAL_STR_FIELDS = (
     "range_raw",
     "chapter",
 )
-_EDITABLE_INT_FIELDS = ("address_end", "size_words", "reference_register", "bit_position")
+_EDITABLE_INT_FIELDS = ("address_end", "protocol_address", "size_words", "reference_register", "bit_position")
 
 
 def _apply_register_edits(
@@ -779,6 +805,8 @@ def _apply_register_edits(
         if not cleaned_name:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Register name cannot be empty.")
         cand.name = cleaned_name[:255]
+        if "display_name" not in fields_set:
+            cand.display_name = cand.name
         changed = True
     if "register_type" in fields_set and patch.register_type is not None:
         rtype = patch.register_type.strip().lower()
@@ -837,28 +865,14 @@ def _apply_register_edits(
 
 def _build_register_row_from_candidate(cand: RegisterCandidateSchema, content_hash: str) -> Register:
     return Register(
-        address=cand.address,
-        address_end=cand.address_end,
+        display_name=cand.display_name or cand.name,
         register_type=cand.register_type,
         function_code=cand.function_code,
-        name=cand.name,
-        description=cand.description,
-        data_type=cand.data_type,
+        protocol_address=cand.protocol_address,
+        address=cand.address,
         size_words=cand.size_words,
-        scale_factor=cand.scale_factor,
-        unit=cand.unit,
+        data_type=cand.data_type,
         access_mode=cand.access_mode,
-        chapter=cand.chapter,
-        category=cand.category,
-        default_value=cand.default_value,
-        range_min=cand.range_min,
-        range_max=cand.range_max,
-        range_raw=cand.range_raw,
-        non_volatile=cand.non_volatile,
-        reference_register=cand.reference_register,
-        bit_position=cand.bit_position,
-        enum_or_bitmask=cand.enum_or_bitmask,
-        extra_fields=cand.extra_fields or None,
         content_hash=content_hash,
     )
 
@@ -907,27 +921,14 @@ def update_saved_register(
         source_file="manual_edit",
         source_location=f"product:{product_id}:reg:{register_id}",
         address=reg.address,
-        address_end=reg.address_end,
+        protocol_address=reg.protocol_address,
         register_type=reg.register_type,
         function_code=reg.function_code,
-        name=reg.name,
-        description=reg.description,
+        name=reg.display_name,
+        display_name=reg.display_name,
         data_type=reg.data_type,
         size_words=reg.size_words,
-        scale_factor=reg.scale_factor,
-        unit=reg.unit,
         access_mode=reg.access_mode,
-        chapter=reg.chapter,
-        category=reg.category,
-        default_value=reg.default_value,
-        range_min=reg.range_min,
-        range_max=reg.range_max,
-        range_raw=reg.range_raw,
-        non_volatile=reg.non_volatile,
-        reference_register=reg.reference_register,
-        bit_position=reg.bit_position,
-        enum_or_bitmask=reg.enum_or_bitmask,
-        extra_fields=dict(reg.extra_fields or {}),
     )
     edited_values = _apply_register_edits(cand, payload, payload.model_fields_set)
     target_status = payload.review_status or current_status
@@ -995,31 +996,130 @@ def update_saved_register(
     return out
 
 
+def update_saved_command(
+    product_id: int,
+    command_id: int,
+    payload: CommandUpdateRequest,
+    db: Session,
+) -> CommandOut:
+    """Copy-on-edit update for a saved ModbusCommand belonging to a product."""
+    product = db.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
+
+    link = db.scalar(
+        select(ProductCommand).where(
+            ProductCommand.product_id == product_id,
+            ProductCommand.command_id == command_id,
+        )
+    )
+    if link is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Command link not found.")
+    db_cmd = db.get(ModbusCommand, command_id)
+    if db_cmd is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Command definition not found.")
+
+    cand = CommandCandidateSchema(
+        candidate_id=f"edit_cmd_{command_id}",
+        product_model=product.model_name,
+        source_file="manual_edit",
+        source_location=f"product:{product_id}:cmd:{command_id}",
+        command_number=db_cmd.command_number,
+        command_tag=db_cmd.command_tag,
+        command_name=db_cmd.command_name,
+        display_name=db_cmd.display_name,
+        subsystem=db_cmd.subsystem,
+        register_type=db_cmd.register_type,
+        function_code=db_cmd.function_code,
+        protocol_address=db_cmd.protocol_address,
+        register_address=db_cmd.register_address,
+        no_of_registers=db_cmd.no_of_registers,
+        data_type=db_cmd.data_type,
+        access_mode=db_cmd.access_mode,
+        description=db_cmd.description,
+        parameters=list(db_cmd.parameters or []),
+        user_notes=db_cmd.user_notes,
+        unprotected_allowed=db_cmd.unprotected_allowed,
+    )
+    fields_set = payload.model_fields_set
+    if "command_number" in fields_set and payload.command_number is not None:
+        cand.command_number = payload.command_number
+    if "command_name" in fields_set and payload.command_name is not None:
+        cleaned = payload.command_name.strip()
+        if not cleaned:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Command name cannot be empty.")
+        cand.command_name = cleaned
+    for str_field in ("command_tag", "display_name", "subsystem", "register_type", "function_code", "data_type", "access_mode", "description", "user_notes"):
+        if str_field in fields_set:
+            val = getattr(payload, str_field)
+            setattr(cand, str_field, val.strip() or None if isinstance(val, str) else None)
+    for int_field in ("protocol_address", "register_address", "no_of_registers"):
+        if int_field in fields_set:
+            setattr(cand, int_field, getattr(payload, int_field))
+    if "parameters" in fields_set:
+        cand.parameters = [str(p).strip() for p in (payload.parameters or []) if str(p).strip()]
+    if "unprotected_allowed" in fields_set:
+        cand.unprotected_allowed = payload.unprotected_allowed
+
+    new_hash = compute_command_content_hash(cand)
+    target_cmd = db.scalar(select(ModbusCommand).where(ModbusCommand.content_hash == new_hash))
+    if target_cmd is None:
+        target_cmd = ModbusCommand(
+            command_number=cand.command_number,
+            command_tag=cand.command_tag,
+            command_name=cand.command_name,
+            display_name=cand.display_name,
+            subsystem=cand.subsystem,
+            register_type=cand.register_type,
+            function_code=cand.function_code,
+            protocol_address=cand.protocol_address,
+            register_address=cand.register_address,
+            no_of_registers=cand.no_of_registers,
+            data_type=cand.data_type,
+            access_mode=cand.access_mode,
+            description=cand.description,
+            parameters=cand.parameters,
+            user_notes=cand.user_notes,
+            unprotected_allowed=cand.unprotected_allowed,
+            content_hash=new_hash,
+        )
+        db.add(target_cmd)
+        db.flush()
+
+    link.selection_reason = "user_edited"
+    if target_cmd.id != command_id:
+        existing_link = db.scalar(
+            select(ProductCommand).where(
+                ProductCommand.product_id == product_id,
+                ProductCommand.command_id == target_cmd.id,
+            )
+        )
+        if existing_link is None:
+            link.command_id = target_cmd.id
+        else:
+            existing_link.selection_reason = "user_edited"
+            db.delete(link)
+
+    db.flush()
+    _cleanup_orphaned_definitions(db)
+    db.commit()
+    db.refresh(target_cmd)
+    out = CommandOut.model_validate(target_cmd)
+    out.selection_reason = "user_edited"
+    return out
+
+
 def compute_register_content_hash(cand: RegisterCandidateSchema) -> str:
-    """Compute deterministic SHA-256 hash over normalized register attributes."""
+    """Compute deterministic SHA-256 hash over stored register attributes."""
     payload = {
-        "address": cand.address,
-        "address_end": cand.address_end,
+        "display_name": cand.display_name or cand.name,
         "register_type": cand.register_type,
         "function_code": cand.function_code,
-        "name": cand.name,
-        "description": cand.description,
-        "data_type": cand.data_type,
+        "protocol_address": cand.protocol_address,
+        "address": cand.address,
         "size_words": cand.size_words,
-        "scale_factor": cand.scale_factor,
-        "unit": cand.unit,
+        "data_type": cand.data_type,
         "access_mode": cand.access_mode,
-        "chapter": cand.chapter,
-        "category": cand.category,
-        "default_value": cand.default_value,
-        "range_min": cand.range_min,
-        "range_max": cand.range_max,
-        "range_raw": cand.range_raw,
-        "non_volatile": cand.non_volatile,
-        "reference_register": cand.reference_register,
-        "bit_position": cand.bit_position,
-        "enum_or_bitmask": cand.enum_or_bitmask,
-        "extra_fields": cand.extra_fields or {},
     }
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -1031,11 +1131,19 @@ def compute_command_content_hash(cmd: CommandCandidateSchema) -> str:
         "command_number": cmd.command_number,
         "command_tag": cmd.command_tag,
         "command_name": cmd.command_name,
+        "display_name": cmd.display_name,
         "subsystem": cmd.subsystem,
+        "register_type": cmd.register_type,
+        "function_code": cmd.function_code,
+        "protocol_address": cmd.protocol_address,
+        "register_address": cmd.register_address,
+        "no_of_registers": cmd.no_of_registers,
+        "data_type": cmd.data_type,
+        "access_mode": cmd.access_mode,
+        "description": cmd.description,
         "parameters": cmd.parameters,
         "user_notes": cmd.user_notes,
         "unprotected_allowed": cmd.unprotected_allowed,
-        "extra_fields": cmd.extra_fields or {},
     }
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()

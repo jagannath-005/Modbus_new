@@ -5,9 +5,8 @@ import json
 import re
 from typing import Any
 
-import httpx
-
 from app.config import get_settings
+from app.services.llm_client import post_llm_json
 from app.services.parsers.base import ExtractedCommandCandidate, ExtractedRegisterCandidate
 
 _RESERVED_RE = re.compile(
@@ -15,26 +14,33 @@ _RESERVED_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Priority order when picking important semantic fields present in a specific document
+# Priority order when picking important semantic fields stored in DB
 _REGISTER_FIELD_PRIORITY: tuple[str, ...] = (
     "data_type",
     "access_mode",
     "size_words",
+    "function_code",
+)
+
+_ALL_MEASURED_REGISTER_FIELDS: tuple[str, ...] = (
+    "data_type",
+    "access_mode",
+    "size_words",
+    "function_code",
     "range",
     "unit",
     "scale_factor",
     "description",
     "default_value",
-    "function_code",
+    "reference_register",
+    "bit_position",
 )
 
 _COIL_FIELD_PRIORITY: tuple[str, ...] = (
     "access_mode",
     "data_type",
-    "reference_register",
-    "bit_position",
+    "size_words",
     "function_code",
-    "description",
 )
 
 _COMMAND_FIELD_PRIORITY: tuple[str, ...] = (
@@ -66,7 +72,7 @@ class ImportantFieldsReport:
 
 
 def is_register_field_populated(cand: ExtractedRegisterCandidate, field_key: str) -> bool:
-    """Check whether a normalized or custom field has a usable value on a register/coil row."""
+    """Check whether a normalized or custom field has a usable value (including enriched values)."""
     if field_key == "range":
         return bool(cand.range_raw or cand.range_min or cand.range_max)
     if field_key.startswith("extra:"):
@@ -84,7 +90,7 @@ def is_register_field_populated(cand: ExtractedRegisterCandidate, field_key: str
 
 
 def is_command_field_populated(cmd: ExtractedCommandCandidate, field_key: str) -> bool:
-    """Check whether a normalized or custom field has a usable value on a command row."""
+    """Check whether a normalized or custom field has a usable value (including enriched values)."""
     if field_key.startswith("extra:"):
         extra_key = field_key[6:]
         val = (cmd.extra_fields or {}).get(extra_key)
@@ -124,7 +130,7 @@ def analyze_register_groups(
             priority_list = _COIL_FIELD_PRIORITY
             mandatory = ["address", "name"]
         else:
-            candidate_fields = ["address", "name", *_REGISTER_FIELD_PRIORITY, *[f"extra:{k}" for k in extra_keys]]
+            candidate_fields = ["address", "name", *_ALL_MEASURED_REGISTER_FIELDS, *[f"extra:{k}" for k in extra_keys]]
             priority_list = _REGISTER_FIELD_PRIORITY
             mandatory = ["address", "name"]
 
@@ -247,10 +253,11 @@ def _collect_extra_keys(rows: list[Any]) -> list[str]:
 
 
 def _compute_fill_rates(rows: list[Any], fields: list[str], checker) -> dict[str, float]:
-    total = max(len(rows), 1)
+    sample_rows = rows[:: max(1, len(rows) // 2000)] if len(rows) > 2000 else rows
+    total = max(len(sample_rows), 1)
     rates: dict[str, float] = {}
     for f in fields:
-        filled = sum(1 for r in rows if checker(r, f))
+        filled = sum(1 for r in sample_rows if checker(r, f))
         if filled > 0:
             rates[f] = round(filled / total, 4)
     return rates
@@ -271,12 +278,6 @@ def _select_fields_by_schema_profile(
         threshold = 0.85 if f in _SPARSE_OPTIONAL_FIELDS else 0.60
         if coverage.get(f, 0.0) >= threshold and f not in selected:
             selected.append(f)
-    # Include custom document columns when widely populated (>= 75%)
-    for f in extra_fields:
-        if coverage.get(f, 0.0) >= 0.75 and f not in selected:
-            selected.append(f)
-        if len(selected) >= 8:
-            break
     return selected
 
 
@@ -328,9 +329,10 @@ def _try_llm_select_important_fields(
     available_keys = list(coverage.keys())
     prompt = {
         "task": (
-            "Analyze this Modbus table schema and select the subset of fields that are strictly "
-            "essential for a row to be considered complete and auto-accepted directly into the database "
-            "without manual preview. Always include the identifier fields."
+            "Analyze this Modbus table schema and select ONLY from core stored fields "
+            "('address', 'name', 'register_type', 'function_code', 'data_type', 'size_words', 'access_mode') "
+            "that are essential for auto-acceptance without manual preview. "
+            "Do NOT select optional display/reference columns like 'unit', 'scale_factor', 'range', 'description', or 'extra:*'."
         ),
         "table_group": table_group,
         "row_count": row_count,
@@ -340,29 +342,15 @@ def _try_llm_select_important_fields(
         "response_format": {"important_fields": ["..."], "rationale": "short explanation"},
     }
     try:
-        resp = httpx.post(
-            f"{settings.llm_api_base.rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {settings.llm_api_key}"},
-            json={
-                "model": settings.llm_model,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a Modbus engineering data analyst. Return valid JSON only with keys "
-                            "'important_fields' (list of exact field keys from available_fields_fill_ratio) "
-                            "and 'rationale' (string)."
-                        ),
-                    },
-                    {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
-                ],
-                "temperature": 0,
-            },
-            timeout=8.0,
+        parsed = post_llm_json(
+            (
+                "You are a Modbus engineering data analyst. Return valid JSON only with keys "
+                "'important_fields' (list of exact field keys from available_fields_fill_ratio) "
+                "and 'rationale' (string)."
+            ),
+            json.dumps(prompt, ensure_ascii=False),
+            timeout=15.0,
         )
-        resp.raise_for_status()
-        parsed = json.loads(resp.json()["choices"][0]["message"]["content"])
         raw_fields = parsed.get("important_fields") or []
         valid_set = set(available_keys) | set(mandatory)
         chosen = list(mandatory)

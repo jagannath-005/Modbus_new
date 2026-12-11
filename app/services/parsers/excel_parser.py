@@ -67,11 +67,19 @@ def parse_excel_file(
         cur_subsystem: str | None = None
 
         found_any_table = False
+        active_addr_col: int | None = None
 
         for row_idx, row in enumerate(rows):
             row_num = row_idx + 1
 
-            detected = classify_header_row(
+            is_numeric_data_row = (
+                mode in ("registers", "coils")
+                and active_addr_col is not None
+                and active_addr_col < len(row)
+                and isinstance(row[active_addr_col], (int, float))
+                and not isinstance(row[active_addr_col], bool)
+            )
+            detected = None if is_numeric_data_row else classify_header_row(
                 row=row,
                 all_rows=rows,
                 row_idx=row_idx,
@@ -80,6 +88,11 @@ def parse_excel_file(
             )
             if detected is not None:
                 mode, field_cols, product_cols, active_extra_cols = detected
+                active_addr_col = (
+                    field_cols.get("coil_address")
+                    if mode == "coils" and "coil_address" in field_cols
+                    else field_cols.get("address")
+                )
                 active_product_cols = select_product_columns(product_cols, requested)
                 for m_name in active_product_cols.values():
                     if m_name not in detected_models:

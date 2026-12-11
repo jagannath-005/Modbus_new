@@ -17,9 +17,11 @@ class RegisterCandidateSchema(BaseModel):
 
     address: int
     address_end: int | None = None
+    protocol_address: int | None = None
     register_type: str = "holding"
     function_code: str | None = None
     name: str
+    display_name: str | None = None
     description: str | None = None
     data_type: str | None = None
     size_words: int | None = None
@@ -37,6 +39,7 @@ class RegisterCandidateSchema(BaseModel):
     bit_position: int | None = None
     enum_or_bitmask: dict[str, Any] | list[Any] | None = None
     extra_fields: dict[str, Any] = Field(default_factory=dict)
+    enrichment_metadata: dict[str, Any] = Field(default_factory=dict)
 
     is_selected: bool = True
     selection_reason: str = "valid_register"
@@ -57,11 +60,21 @@ class CommandCandidateSchema(BaseModel):
     command_number: int
     command_tag: str | None = None
     command_name: str
+    display_name: str | None = None
     subsystem: str | None = None
+    register_type: str | None = None
+    function_code: str | None = None
+    protocol_address: int | None = None
+    register_address: int | None = None
+    no_of_registers: int | None = None
+    data_type: str | None = None
+    access_mode: str | None = None
+    description: str | None = None
     parameters: list[str] = Field(default_factory=list)
     user_notes: str | None = None
     unprotected_allowed: bool | None = None
     extra_fields: dict[str, Any] = Field(default_factory=dict)
+    enrichment_metadata: dict[str, Any] = Field(default_factory=dict)
 
     is_selected: bool = True
     selection_reason: str = "valid_command"
@@ -111,9 +124,11 @@ class CandidateDecision(BaseModel):
     review_status: Literal["accepted", "rejected"] | None = None
     address: int | None = None
     address_end: int | None = None
+    protocol_address: int | None = None
     register_type: str | None = None
     function_code: str | None = None
     name: str | None = None
+    display_name: str | None = None
     description: str | None = None
     data_type: str | None = None
     size_words: int | None = None
@@ -137,9 +152,11 @@ class RegisterUpdateRequest(BaseModel):
 
     address: int | None = None
     address_end: int | None = None
+    protocol_address: int | None = None
     register_type: str | None = None
     function_code: str | None = None
     name: str | None = None
+    display_name: str | None = None
     description: str | None = None
     data_type: str | None = None
     size_words: int | None = None
@@ -193,28 +210,14 @@ class RegisterOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    address: int
-    address_end: int | None
+    display_name: str
     register_type: str
     function_code: str | None
-    name: str
-    description: str | None
-    data_type: str | None
+    protocol_address: int | None = None
+    address: int
     size_words: int | None
-    scale_factor: str | None
-    unit: str | None
+    data_type: str | None
     access_mode: str | None
-    chapter: str | None
-    category: str
-    default_value: str | None
-    range_min: str | None
-    range_max: str | None
-    range_raw: str | None = None
-    non_volatile: bool | None = None
-    reference_register: int | None = None
-    bit_position: int | None = None
-    enum_or_bitmask: dict[str, Any] | list[Any] | None
-    extra_fields: dict[str, Any] | None = None
     review_status: str = "accepted"
     selection_reason: str | None = None
 
@@ -226,12 +229,43 @@ class CommandOut(BaseModel):
     command_number: int
     command_tag: str | None
     command_name: str
+    display_name: str | None = None
     subsystem: str | None
+    register_type: str | None = None
+    function_code: str | None = None
+    protocol_address: int | None = None
+    register_address: int | None = None
+    no_of_registers: int | None = None
+    data_type: str | None = None
+    access_mode: str | None = None
+    description: str | None = None
     parameters: list[str]
     user_notes: str | None
     unprotected_allowed: bool | None
     extra_fields: dict[str, Any] | None = None
+    enrichment_metadata: dict[str, Any] | None = None
     selection_reason: str | None = None
+
+
+class CommandUpdateRequest(BaseModel):
+    """Payload to manually edit a saved command instruction."""
+
+    command_number: int | None = None
+    command_tag: str | None = None
+    command_name: str | None = None
+    display_name: str | None = None
+    subsystem: str | None = None
+    register_type: str | None = None
+    function_code: str | None = None
+    protocol_address: int | None = None
+    register_address: int | None = None
+    no_of_registers: int | None = None
+    data_type: str | None = None
+    access_mode: str | None = None
+    description: str | None = None
+    parameters: list[str] | None = None
+    user_notes: str | None = None
+    unprotected_allowed: bool | None = None
 
 
 class ReviewStatusUpdateRequest(BaseModel):

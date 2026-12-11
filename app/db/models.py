@@ -109,37 +109,22 @@ class IngestionJob(Base):
 
 
 class Register(Base):
-    """Canonical normalized Modbus register or coil definition."""
+    """Canonical normalized Modbus register or coil definition storing core fields."""
 
     __tablename__ = "registers"
     __table_args__ = (
         Index("ix_registers_addr_type", "address", "register_type"),
-        Index("ix_registers_category", "category"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    address: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    address_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    display_name: Mapped[str] = mapped_column(Text, nullable=False)
     register_type: Mapped[str] = mapped_column(String(64), default="holding", nullable=False)
     function_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    name: Mapped[str] = mapped_column(Text, nullable=False)
-    description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    data_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    protocol_address: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    address: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     size_words: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    scale_factor: Mapped[str | None] = mapped_column(Text, nullable=True)
-    unit: Mapped[str | None] = mapped_column(Text, nullable=True)
+    data_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     access_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    chapter: Mapped[str | None] = mapped_column(Text, nullable=True)
-    category: Mapped[str] = mapped_column(String(64), default="measurement", nullable=False)
-    default_value: Mapped[str | None] = mapped_column(Text, nullable=True)
-    range_min: Mapped[str | None] = mapped_column(Text, nullable=True)
-    range_max: Mapped[str | None] = mapped_column(Text, nullable=True)
-    range_raw: Mapped[str | None] = mapped_column(Text, nullable=True)
-    non_volatile: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    reference_register: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    bit_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    enum_or_bitmask: Mapped[dict | list | None] = mapped_column(JSONVariant, nullable=True)
-    extra_fields: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
 
     accepted_registers: Mapped[list["AcceptedRegister"]] = relationship(
@@ -209,11 +194,19 @@ class ModbusCommand(Base):
     command_number: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     command_tag: Mapped[str | None] = mapped_column(Text, nullable=True)
     command_name: Mapped[str] = mapped_column(Text, nullable=False)
+    display_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     subsystem: Mapped[str | None] = mapped_column(Text, nullable=True)
+    register_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    function_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    protocol_address: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    register_address: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    no_of_registers: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    data_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    access_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     parameters: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
     user_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     unprotected_allowed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    extra_fields: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
 
     product_commands: Mapped[list["ProductCommand"]] = relationship(
