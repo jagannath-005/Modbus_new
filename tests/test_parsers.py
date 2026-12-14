@@ -318,16 +318,33 @@ def test_rotated_pdf_headers_and_actionable_command_discovery(tmp_path: Path, mo
     assert by_addr[132].data_type == "UINT32"
     assert by_addr[132].size_words == 2
 
-    # Holding page with actionable write/toggle command text is selected, Input Registers page is excluded
-    cmd_pages = extract_pdf_command_pages_text(pdf_path)
+    # Register-map-only PDFs with reset/toggle notes must NOT be treated as command tables
+    assert extract_pdf_command_pages_text(pdf_path) == {}
+
+    # An explicit Command Interface section IS selected, and LLM prompt instructs strictly not to derive commands from registers
+    cmd_pdf_path = tmp_path / "explicit_cmd_map.pdf"
+    cmd_doc = pymupdf.open()
+    cp = cmd_doc.new_page()
+    cp.insert_text(
+        (40, 40),
+        "Command Interface\n"
+        "Command Number | Command Name | Register\n"
+        "12 | Reset Peak Demand | 5000\n",
+    )
+    cmd_doc.save(str(cmd_pdf_path))
+    cmd_doc.close()
+
+    cmd_pages = extract_pdf_command_pages_text(cmd_pdf_path)
     assert list(cmd_pages.keys()) == [1]
 
-    # Guardrail in extract_commands_via_llm keeps genuine write/reset commands and rejects telemetry/reserved leaks
     monkeypatch.setenv("LLM_API_KEY", "test-key")
     monkeypatch.setenv("LLM_FALLBACK_ENABLED", "true")
     get_settings.cache_clear()
 
+    captured_prompts: list[str] = []
+
     def fake_cmd_post(url, **kwargs):
+        captured_prompts.append(kwargs["json"]["messages"][0]["content"])
         return SimpleNamespace(
             raise_for_status=lambda: None,
             json=lambda: {
@@ -336,10 +353,10 @@ def test_rotated_pdf_headers_and_actionable_command_discovery(tmp_path: Path, mo
                         "message": {
                             "content": (
                                 '{"commands": ['
-                                '{"command_number": null, "command_name": "Reset PF to 1", "command_tag": "CMD_RESET_PF", '
-                                '"register_type": "holding", "function_code": "06", "register_address": 205, '
-                                '"no_of_registers": 1, "data_type": "INT16", "access_mode": "W", '
-                                '"parameters": ["1 = Reset PF to 1"], "description": "Reset power factor trigger."},'
+                                '{"command_number": 12, "command_name": "Reset Peak Demand", "command_tag": "CMD_RESET_PEAK", '
+                                '"register_type": "holding", "function_code": "16", "register_address": 5000, '
+                                '"no_of_registers": 1, "data_type": "UINT16", "access_mode": "W", '
+                                '"parameters": ["5000 = Command Code"], "description": "Explicit command interface entry."},'
                                 '{"command_number": null, "command_name": "Inverter - Daily Energy", '
                                 '"register_type": "input", "register_address": 132, "description": "Read-only register"}'
                                 "]}"
@@ -352,12 +369,14 @@ def test_rotated_pdf_headers_and_actionable_command_discovery(tmp_path: Path, mo
 
     monkeypatch.setattr(httpx, "post", fake_cmd_post)
     try:
-        llm_cmds, llm_warns = extract_commands_via_llm(cmd_pages, pdf_path.name, "TRIO")
+        llm_cmds, llm_warns = extract_commands_via_llm(cmd_pages, cmd_pdf_path.name, "TRIO")
         assert llm_warns == []
+        assert len(captured_prompts) == 1
+        assert "DO NOT derive" in captured_prompts[0]
         assert len(llm_cmds) == 1
-        assert llm_cmds[0].command_number == 1
-        assert llm_cmds[0].command_name == "Reset PF to 1"
-        assert llm_cmds[0].register_address == 205
+        assert llm_cmds[0].command_number == 12
+        assert llm_cmds[0].command_name == "Reset Peak Demand"
+        assert llm_cmds[0].register_address == 5000
         assert llm_cmds[0].access_mode == "W"
     finally:
         monkeypatch.delenv("LLM_API_KEY", raising=False)

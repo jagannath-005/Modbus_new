@@ -285,7 +285,7 @@ def extract_pdf_pages_text(file_path: Path, page_numbers: list[int]) -> dict[int
 
 
 def extract_pdf_command_pages_text(file_path: Path, max_pages: int = 6) -> dict[int, str]:
-    """Return raw text for PDF pages containing command tables or control/write command actions."""
+    """Return raw text ONLY for PDF pages that explicitly contain Modbus command tables/instructions."""
     explicit_cmd_markers = (
         "command interface",
         "command table",
@@ -299,28 +299,10 @@ def extract_pdf_command_pages_text(file_path: Path, max_pages: int = 6) -> dict[
         "control block",
         "semaphore",
     )
-    actionable_cmd_markers = (
-        "control word",
-        "remote control",
-        "write command",
-        "write commands",
-        "execute command",
-        "toggle bit",
-        "written to 1",
-        "reset active power",
-        "reset reactive power",
-        "reset pf",
-        "function code 05",
-        "function code 06",
-        "function code 16",
-    )
+    explicit_cmd_num_re = re.compile(r"\b(?:write\s+command\s+\d+|command\s+\d+\s*(?:to|:|-))\b", re.IGNORECASE)
     excluded_section_markers = (
         "table of contents",
         "document revisions",
-        "5.2 input registers",
-        "5.2.1",
-        "5.2.2",
-        "5.2.3",
     )
     scored: list[tuple[int, int, str]] = []
     doc = pymupdf.open(str(file_path))
@@ -328,14 +310,12 @@ def extract_pdf_command_pages_text(file_path: Path, max_pages: int = 6) -> dict[
         for idx in range(len(doc)):
             txt = doc[idx].get_text("text")
             low = re.sub(r"\s+", " ", txt.lower())
-            if any(m in low for m in excluded_section_markers) and not any(
-                kw in low for kw in (*explicit_cmd_markers, "toggle bit", "written to 1")
-            ):
+            if any(m in low for m in excluded_section_markers):
                 continue
             explicit_hits = sum(1 for kw in explicit_cmd_markers if kw in low)
-            action_hits = sum(1 for kw in actionable_cmd_markers if kw in low)
-            if explicit_hits > 0 or action_hits > 0:
-                score = explicit_hits * 10 + action_hits
+            num_hits = len(explicit_cmd_num_re.findall(low))
+            if explicit_hits > 0 or num_hits > 0:
+                score = explicit_hits * 10 + num_hits * 5
                 scored.append((score, idx + 1, txt))
     finally:
         doc.close()

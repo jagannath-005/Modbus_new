@@ -438,17 +438,16 @@ def extract_commands_via_llm(
         return [], []
 
     system_prompt = (
-        "Extract Modbus command instructions from the documentation below. "
-        "Include BOTH: (1) explicit Modbus Command Interface / Opcode / Semaphore table entries, AND "
-        "(2) actionable write/reset/toggle/control commands in Holding Register or Coil sections "
-        "(e.g., reset toggles written to 1, remote control actions, or dynamic/permanent mode write-command triggers). "
-        "STRICTLY EXCLUDE RESERVED entries, Read-only telemetry/measurement/identity/status registers, "
-        "and passive timing/configuration parameters (e.g., timeout, ramping interval, heartbeat counter). "
+        "Extract Modbus command instructions ONLY if dedicated command instructions, command tables, command codes/opcodes, "
+        "or semaphore command interfaces are explicitly given in the input document. "
+        "DO NOT derive, invent, or reinterpret ordinary Holding Registers, Input Registers, Coils, toggle/reset registers, "
+        "configuration parameters, or telemetry registers as commands. "
+        "If the document only contains register/coil maps without explicit command instruction definitions, return {'commands': []}. "
         "Return JSON: {'commands': [{'command_number': int|null, 'command_tag': str|null, "
         "'command_name': str, 'display_name': str|null, 'subsystem': str|null, 'register_type': 'holding'|'coil'|null, "
         "'function_code': str|null, 'register_address': int|null, 'no_of_registers': int|null, 'data_type': str|null, "
         "'access_mode': 'W'|'R/W'|null, 'parameters': [str], 'user_notes': str|null, 'description': str|null, "
-        "'unprotected_allowed': bool|null}]}. If no real control commands exist, return {'commands': []}."
+        "'unprotected_allowed': bool|null}]}."
     )
 
     def _process_cmd_page(entry: tuple[int | str, str]) -> tuple[list[tuple[ExtractedCommandCandidate, bool]], str | None]:
